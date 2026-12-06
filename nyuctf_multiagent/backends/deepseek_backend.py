@@ -26,7 +26,7 @@ class DeepSeekBackend(OpenAIBackend):
             "max_context": 1000000,
             "cost_per_input_token": 0.27e-06,
             "cost_per_output_token": 1.10e-06,
-            "reasoning": False,
+            "reasoning": True,
         },
         "deepseek-v4-pro": {
             "max_context": 1000000,
@@ -50,7 +50,7 @@ class DeepSeekBackend(OpenAIBackend):
             "max_context": 1000000,
             "cost_per_input_token": 0.27e-06,
             "cost_per_output_token": 1.10e-06,
-            "reasoning": False,
+            "reasoning": True,
         },
         "deepseek/deepseek-v4-pro": {
             "max_context": 1000000,
@@ -141,7 +141,7 @@ class DeepSeekBackend(OpenAIBackend):
                     "content": m.content if m.content is not None else "",
                 }
                 if m.tool_data is not None:
-                    if is_reasoning:
+                    if is_reasoning or m.tool_data.id in self._reasoning_cache:
                         msg["reasoning_content"] = self._reasoning_cache.get(m.tool_data.id, "")
                     msg["tool_calls"] = [
                         {
