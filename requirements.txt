@@ -8,3 +8,4 @@ backoff>=2.2.1
 pyte>=0.8.2
 tiktoken>=0.7.0
 nyuctf
+tsec-benchmark

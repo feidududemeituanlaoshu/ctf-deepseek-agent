@@ -31,7 +31,7 @@ class BaseAgent:
         self.add_user_message(self.prompter.get("initial"))
 
     def check_flag_in_response(self, response):
-        if response is None:
+        if response is None or not getattr(self.challenge, "flag", None):
             return
         stripped_flag = self.challenge.flag
         if "{" in stripped_flag:
