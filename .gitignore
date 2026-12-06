@@ -1,0 +1,33 @@
+# Environment & Secrets
+.env
+*.env.local
+
+# Logs & Runtime Outputs
+logs/
+*.jsonl
+flags_output.csv
+state.json
+
+# Offline Packages & Docker Archives
+wheels/
+*.tar
+*.tar.gz
+*.zip
+
+# Sandbox Working Directories
+workspace_tmp/
+ghidra_projects/
+
+# Python Cache & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

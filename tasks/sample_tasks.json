@@ -1,0 +1,12 @@
+[
+  {
+    "id": "crypto_demo_01",
+    "title": "Simple XOR Check",
+    "category_hint": "auto",
+    "description": "Analyze the provided challenge files in the working directory and recover the flag matching flag{...}.",
+    "target_url": null,
+    "target_host": null,
+    "target_port": null,
+    "files_dir": null
+  }
+]
