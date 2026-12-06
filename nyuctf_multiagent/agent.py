@@ -408,7 +408,7 @@ class ExecutorAgent(BaseAgent):
 
 class PlannerExecutorSystem:
     """Holds all the agents of the multi-agent system."""
-    def __init__(self, environment, challenge, autoprompter, planner, executor, max_cost=1.0, logfile=None):
+    def __init__(self, environment, challenge, autoprompter, planner, executor, max_cost=1.0, max_time=None, logfile=None):
         self.environment = environment
         self.challenge = challenge
         self.autoprompter = autoprompter
@@ -416,6 +416,7 @@ class PlannerExecutorSystem:
         self.executor = executor
 
         self.max_cost = max_cost
+        self.max_time = max_time
         self.logfile = logfile
 
         self.all_executors = []
@@ -436,11 +437,16 @@ class PlannerExecutorSystem:
         self.dump_log(error=error)
         logger.stop_progress()
 
+    def time_exceeded(self):
+        return self.max_time is not None and (now() - self.start_time) >= self.max_time
+
     def get_exit_reason(self):
         if self.environment.solved:
             return "solved"
         elif self.environment.giveup:
             return "giveup"
+        elif self.time_exceeded():
+            return "timeout"
         elif self.total_cost() > self.max_cost:
             return "cost"
         elif self.planner.conversation.round > self.planner.max_rounds:
@@ -517,6 +523,7 @@ class PlannerExecutorSystem:
         self.planner.add_user_message(planner_initial)
 
         while not self.environment.solved and not self.environment.giveup and \
+                not self.time_exceeded() and \
                 self.planner.conversation.round <= self.planner.max_rounds and \
                 self.total_cost() <= self.max_cost:
             self.planner.conversation.next_round()
@@ -540,6 +547,7 @@ class PlannerExecutorSystem:
         executor.add_user_message(executor.prompter.get("initial", task_description=task_description))
 
         while not self.environment.solved and not executor.finished \
+                and not self.time_exceeded() \
                 and executor.conversation.round <= executor.max_rounds \
                 and self.total_cost() <= self.max_cost:
             executor.conversation.next_round()

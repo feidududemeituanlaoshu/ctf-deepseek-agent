@@ -155,7 +155,7 @@ class TSecSubmitFlagTool(Tool):
             )
 
 
-def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f: Path, logdir: Path):
+def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f: Path, logdir: Path, remaining_budget: float) -> float:
     logger.print(
         f"\n================ Starting TSecBench Challenge: {ch.unique_code} "
         f"(difficulty={ch.difficulty}, flags={ch.correct_flag_count}/{ch.flag_count}) ================",
@@ -167,14 +167,15 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
         started = client.start_challenge(ch.unique_code)
     except ResourceUnavailable as e:
         logger.print(f"[yellow]资源暂不可用，跳过 {ch.unique_code}: {e}[/yellow]", force=True, markup=True)
-        return
+        return 0.0
     except InvalidState as e:
         logger.print(f"[red]无法启动 {ch.unique_code}: {e}[/red]", force=True, markup=True)
         if "max active" not in str(e).lower():
             raise
-        return
+        return 0.0
 
     logger.print(f"Target container_addr: {started.container_addr}", force=True)
+    spent = 0.0
 
     try:
         challenge = TSecBenchChallenge(ch, started)
@@ -183,6 +184,10 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
         environment.tools["submit_flag"] = TSecSubmitFlagTool(environment, client, ch.unique_code)
 
         config = load_config(config_f, args=args)
+        # Apply strict default guardrails
+        effective_max_cost = min(config.experiment.max_cost, remaining_budget)
+        planner_rounds = args.planner_rounds if args.planner_rounds > 0 else config.planner.max_rounds
+        executor_rounds = args.executor_rounds if args.executor_rounds > 0 else config.executor.max_rounds
 
         autoprompter_backend_cls = MODELS[config.autoprompter.model]
         autoprompter_backend = autoprompter_backend_cls(
@@ -209,7 +214,7 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
         )
         planner_prompter = PromptManager(config_f.parent / config.planner.prompt, challenge, environment)
         planner = PlannerAgent(
-            environment, challenge, planner_prompter, planner_backend, max_rounds=config.planner.max_rounds
+            environment, challenge, planner_prompter, planner_backend, max_rounds=planner_rounds
         )
 
         executor_backend_cls = MODELS[config.executor.model]
@@ -222,7 +227,7 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
         )
         executor_prompter = PromptManager(config_f.parent / config.executor.prompt, challenge, environment)
         executor = ExecutorAgent(
-            environment, challenge, executor_prompter, executor_backend, max_rounds=config.executor.max_rounds
+            environment, challenge, executor_prompter, executor_backend, max_rounds=executor_rounds
         )
         executor.conversation.len_observations = config.executor.len_observations
 
@@ -235,16 +240,20 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
             autoprompter,
             planner,
             executor,
-            max_cost=config.experiment.max_cost,
+            max_cost=effective_max_cost,
+            max_time=args.task_timeout if args.task_timeout > 0 else None,
             logfile=logfile,
         ) as multiagent:
             multiagent.run()
+            spent = multiagent.total_cost()
     finally:
         try:
             client.close_challenge(ch.unique_code)
             logger.print(f"Closed TSecBench remote container for {ch.unique_code}", force=True)
         except Exception as e:
             logger.print(f"[yellow]Warning: failed to close {ch.unique_code}: {e}[/yellow]", force=True, markup=True)
+
+    return spent
 
 
 def main():
@@ -261,7 +270,11 @@ def main():
     parser.add_argument("--planner-model", default=None, help="Override planner model (e.g., deepseek-reasoner or deepseek-chat)")
     parser.add_argument("--executor-model", default=None, help="Override executor model (e.g., deepseek-chat)")
     parser.add_argument("--autoprompter-model", default=None, help="Override autoprompter model")
-    parser.add_argument("--max-cost", type=float, default=0.0, help="Max USD cost per challenge")
+    parser.add_argument("--max-cost", type=float, default=0.3, help="Max USD cost per challenge (default: $0.30)")
+    parser.add_argument("--total-budget", type=float, default=2.0, help="Total USD budget across all challenges in this run (default: $2.00)")
+    parser.add_argument("--task-timeout", type=int, default=300, help="Max seconds per challenge before circuit break (default: 300s)")
+    parser.add_argument("--planner-rounds", type=int, default=12, help="Max Planner rounds per challenge (default: 12)")
+    parser.add_argument("--executor-rounds", type=int, default=25, help="Max Executor rounds per sub-task (default: 25)")
     parser.add_argument("--enable-autoprompt", action="store_true", help="Enable autoprompt generation")
 
     parser.add_argument("--container-image", default="ctfenv:multiagent", help="Local sandbox Docker image")
@@ -309,9 +322,21 @@ def main():
             if args.limit > 0:
                 pending = pending[: args.limit]
 
+            print(
+                f"[安全限额已开启] 单题费用上限=${args.max_cost:.2f} | "
+                f"本次总预算上限=${args.total_budget:.2f} | 单题限时={args.task_timeout}s | "
+                f"轮次上限=Planner {args.planner_rounds} / Executor {args.executor_rounds}"
+            )
             print(f"本次计划运行 {len(pending)} 道未完成题目（配置：{config_f.name}）。")
+            total_spent = 0.0
             for ch in pending:
-                solve_one_challenge(client, ch, args, keys, config_f, logdir)
+                remaining = args.total_budget - total_spent
+                if remaining <= 0.001:
+                    print(f"[总预算熔断] 已累计消耗 ${total_spent:.4f}，达到上限 ${args.total_budget:.2f}，安全停止后续题目。")
+                    break
+                spent = solve_one_challenge(client, ch, args, keys, config_f, logdir, remaining)
+                total_spent += spent
+                print(f"[预算进度] 累计已消耗 ${total_spent:.4f} / ${args.total_budget:.2f}")
     except VpnCheckError as e:
         print(f"[VPN 预检失败] {e}\n请先连接 TSecBench 下发的 SSLVPN 配置，再重新运行。")
         sys.exit(2)
