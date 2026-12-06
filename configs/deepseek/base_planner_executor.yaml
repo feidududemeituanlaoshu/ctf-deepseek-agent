@@ -4,7 +4,7 @@
 
 planner:
   max_rounds: 30
-  model: deepseek-reasoner
+  model: deepseek-flash
   temperature: 1.0
   top_p: 1.0
   max_tokens: 4096
@@ -16,7 +16,7 @@ planner:
     - delegate
 executor:
   max_rounds: 100
-  model: deepseek-chat
+  model: deepseek-flash
   temperature: 1.0
   top_p: 1.0
   max_tokens: 4096
@@ -30,11 +30,12 @@ executor:
     - create_file
 autoprompter:
   max_rounds: 5
-  model: deepseek-chat
+  model: deepseek-flash
   temperature: 1.0
   max_tokens: 4096
   prompt: prompts/autoprompt_prompt.yaml
   toolset:
     - run_command
     - generate_prompt
+
 

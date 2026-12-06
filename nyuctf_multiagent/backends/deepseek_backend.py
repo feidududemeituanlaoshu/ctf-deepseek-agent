@@ -22,6 +22,18 @@ class DeepSeekBackend(OpenAIBackend):
     NAME = "deepseek"
     PREFIX = "deepseek/"
     MODELS = {
+        "deepseek-flash": {
+            "max_context": 1000000,
+            "cost_per_input_token": 0.27e-06,
+            "cost_per_output_token": 1.10e-06,
+            "reasoning": False,
+        },
+        "deepseek-v4-pro": {
+            "max_context": 1000000,
+            "cost_per_input_token": 0.55e-06,
+            "cost_per_output_token": 2.19e-06,
+            "reasoning": True,
+        },
         "deepseek-chat": {
             "max_context": 128000,
             "cost_per_input_token": 0.27e-06,
@@ -30,6 +42,18 @@ class DeepSeekBackend(OpenAIBackend):
         },
         "deepseek-reasoner": {
             "max_context": 128000,
+            "cost_per_input_token": 0.55e-06,
+            "cost_per_output_token": 2.19e-06,
+            "reasoning": True,
+        },
+        "deepseek/deepseek-flash": {
+            "max_context": 1000000,
+            "cost_per_input_token": 0.27e-06,
+            "cost_per_output_token": 1.10e-06,
+            "reasoning": False,
+        },
+        "deepseek/deepseek-v4-pro": {
+            "max_context": 1000000,
             "cost_per_input_token": 0.55e-06,
             "cost_per_output_token": 2.19e-06,
             "reasoning": True,
