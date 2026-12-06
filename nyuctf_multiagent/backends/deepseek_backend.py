@@ -67,6 +67,7 @@ class DeepSeekBackend(OpenAIBackend):
             timeout=float(os.getenv("DEEPSEEK_API_TIMEOUT", "180")),
         )
         self.tool_schemas = [self.get_tool_schema(tool) for tool in tools.values()]
+        self._reasoning_cache = {}
 
     @backoff.on_exception(
         backoff.expo,
@@ -101,6 +102,7 @@ class DeepSeekBackend(OpenAIBackend):
         return self.in_price * prompt_tokens + self.out_price * completion_tokens
 
     def send(self, messages):
+        is_reasoning = self.MODELS[self.model].get("reasoning", False)
         formatted_messages = []
         for m in messages:
             if m.role == MessageRole.OBSERVATION:
@@ -110,12 +112,13 @@ class DeepSeekBackend(OpenAIBackend):
                     "tool_call_id": m.tool_data.id,
                 }
             elif m.role == MessageRole.ASSISTANT:
-                # Ensure content is always a string (never omitted/None) for strict vLLM/DeepSeek proxies
                 msg = {
                     "role": m.role.value,
                     "content": m.content if m.content is not None else "",
                 }
                 if m.tool_data is not None:
+                    if is_reasoning:
+                        msg["reasoning_content"] = self._reasoning_cache.get(m.tool_data.id, "")
                     msg["tool_calls"] = [
                         {
                             "id": m.tool_data.id,
@@ -126,6 +129,8 @@ class DeepSeekBackend(OpenAIBackend):
                             },
                         }
                     ]
+                elif is_reasoning:
+                    msg["reasoning_content"] = ""
             else:
                 msg = {"role": m.role.value, "content": m.content or ""}
             formatted_messages.append(msg)
@@ -139,8 +144,11 @@ class DeepSeekBackend(OpenAIBackend):
         except Exception as e:
             return BackendResponse(error=f"Unexpected API Error: {e}")
 
+        reasoning_text = getattr(choice_msg, "reasoning_content", None) or ""
         if choice_msg.tool_calls and len(choice_msg.tool_calls) > 0:
             oai_call = choice_msg.tool_calls[0]
+            if reasoning_text:
+                self._reasoning_cache[oai_call.id] = reasoning_text
             tool_call = ToolCall(
                 name=oai_call.function.name,
                 id=oai_call.id,
@@ -149,4 +157,8 @@ class DeepSeekBackend(OpenAIBackend):
         else:
             tool_call = None
 
-        return BackendResponse(content=choice_msg.content, tool_call=tool_call, cost=cost)
+        display_content = choice_msg.content
+        if not display_content and reasoning_text and tool_call is not None:
+            display_content = f"[R1 Thought] {reasoning_text[:500]}..." if len(reasoning_text) > 500 else f"[R1 Thought] {reasoning_text}"
+
+        return BackendResponse(content=display_content, tool_call=tool_call, cost=cost)

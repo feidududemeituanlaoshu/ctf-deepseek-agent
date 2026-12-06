@@ -1,0 +1,9 @@
+{
+  "2026s-cry-smoke_xor": {
+    "year": "2026",
+    "event": "Local-Smoke",
+    "category": "crypto",
+    "challenge": "smoke_xor",
+    "path": "smoke_xor"
+  }
+}

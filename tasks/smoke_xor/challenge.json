@@ -1,0 +1,12 @@
+{
+  "name": "smoke_xor",
+  "category": "crypto",
+  "description": "Recover the flag from output.txt which was produced by encrypt.py.",
+  "flag": "flag{deepseek_dcipher_smoke_test_2026}",
+  "points": 100,
+  "compose": false,
+  "files": [
+    "encrypt.py",
+    "output.txt"
+  ]
+}

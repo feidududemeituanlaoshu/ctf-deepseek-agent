@@ -1,4 +1,5 @@
 import os
+import shutil
 import getpass
 from pathlib import Path
 from datetime import datetime
@@ -6,6 +7,15 @@ from dotenv import load_dotenv
 
 from .config import Config
 from nyuctf_multiagent.backends import MODELS
+
+if not shutil.which("docker"):
+    for _d in [
+        Path(os.getenv("LOCALAPPDATA", "")) / "Programs" / "DockerDesktop" / "resources" / "bin",
+        Path(r"C:\Program Files\Docker\Docker\resources\bin"),
+    ]:
+        if (_d / "docker.exe").exists():
+            os.environ["PATH"] = f"{_d}{os.pathsep}{os.environ.get('PATH', '')}"
+            break
 
 
 class APIKeys(dict):
