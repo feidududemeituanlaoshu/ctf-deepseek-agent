@@ -92,6 +92,24 @@ class DeepSeekBackend(OpenAIBackend):
         )
         self.tool_schemas = [self.get_tool_schema(tool) for tool in tools.values()]
         self._reasoning_cache = {}
+        self._escalated = False
+
+    def escalate_to(self, target_model: str) -> bool:
+        """Dynamically switch to a stronger DeepSeek model mid-challenge (e.g., deepseek-v4-pro)."""
+        if not target_model or target_model.lower() in ("none", "off") or self._escalated:
+            return False
+        if target_model not in self.MODELS:
+            return False
+        if self.model == target_model:
+            return False
+        self.model = target_model
+        self.api_model = (
+            target_model[len(self.PREFIX):] if target_model.startswith(self.PREFIX) else target_model
+        )
+        self.in_price = self.MODELS[target_model]["cost_per_input_token"]
+        self.out_price = self.MODELS[target_model]["cost_per_output_token"]
+        self._escalated = True
+        return True
 
     @backoff.on_exception(
         backoff.expo,

@@ -75,12 +75,15 @@ class Logger:
 
     def start_progress(self):
         """Start the status bar for progress updates"""
+        if self.quiet:
+            return
         self.progress = Status("PROGRESS: ...", console=self.console)
         self.progress.start()
     def stop_progress(self):
         """Stop the status bar for progress updates"""
         if self.progress is not None:
             self.progress.stop()
+            self.progress = None
 
     def progress_message(self, message):
         # Do not quiet this

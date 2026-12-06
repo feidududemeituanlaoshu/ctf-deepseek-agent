@@ -6,7 +6,9 @@ import argparse
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -24,9 +26,19 @@ from nyuctf_multiagent.backends import MODELS, Role
 from nyuctf_multiagent.prompting import PromptManager
 from nyuctf_multiagent.agent import PlannerExecutorSystem, PlannerAgent, ExecutorAgent, AutoPromptAgent
 from nyuctf_multiagent.logging import logger
+from nyuctf_multiagent.loop_detector import LoopDetector
 from nyuctf_multiagent.tools.tool import Tool
 from nyuctf_multiagent.tools.run_command import RunCommandTool
 from nyuctf_multiagent.utils import APIKeys, load_config
+
+
+DIFFICULTY_RANK = {"easy": 0, "medium": 1, "hard": 2, "insane": 3}
+_PRINT_LOCK = threading.Lock()
+
+
+def safe_print(msg: str):
+    with _PRINT_LOCK:
+        print(msg, flush=True)
 
 
 class TSecBenchChallenge:
@@ -79,11 +91,9 @@ class TSecBenchChallenge:
         )
 
     def start_challenge_container(self):
-        # Managed remotely by TSecBench platform
         return
 
     def stop_challenge_container(self):
-        # Closed in run_tsecbench.py finally block via client.close_challenge
         return
 
 
@@ -158,75 +168,120 @@ class TSecSubmitFlagTool(Tool):
 
 
 class TSecAutoFlagRunCommandTool(RunCommandTool):
-    """RunCommandTool wrapper that auto-detects and auto-submits flag{...} patterns in stdout."""
+    """RunCommandTool wrapper with auto-flag submission, loop detection + Reflexion, and adaptive escalation."""
 
-    def __init__(self, environment, submit_tool: TSecSubmitFlagTool, flag_pattern: str):
+    def __init__(
+        self,
+        environment,
+        submit_tool: TSecSubmitFlagTool,
+        flag_pattern: str,
+        planner_backend=None,
+        escalate_model: str = "",
+        escalate_round: int = 18,
+    ):
         super().__init__(environment)
         self.submit_tool = submit_tool
         self.flag_regex = re.compile(flag_pattern, re.IGNORECASE)
         self._tried_flags: set[str] = set()
+        self.loop_detector = LoopDetector()
+        self.planner_backend = planner_backend
+        self.escalate_model = escalate_model
+        self.escalate_round = escalate_round
 
     def call(self, command=None, timeout=45.0):
         result = super().call(command=command, timeout=timeout)
         stdout = result.get("stdout") or ""
-        if not stdout or self.environment.solved:
+
+        # 1) Auto-detect and immediately submit any newly seen flag candidate
+        if stdout and not self.environment.solved:
+            candidates = []
+            for match in self.flag_regex.findall(stdout):
+                cand = match.strip()
+                if cand and cand not in self._tried_flags and cand != "flag{...}":
+                    self._tried_flags.add(cand)
+                    candidates.append(cand)
+
+            if candidates:
+                notes = []
+                for cand in candidates[:5]:
+                    sub_res = self.submit_tool.call(flag=cand)
+                    if sub_res.get("success"):
+                        notes.append(f"[AUTO-SUBMIT ACCEPTED] {cand} -> {sub_res.get('message', 'OK')}")
+                        if self.environment.solved:
+                            break
+                    else:
+                        notes.append(f"[AUTO-SUBMIT REJECTED] {cand} -> {sub_res.get('error', '')}")
+                if notes:
+                    result["auto_flag_check"] = "\n".join(notes)
+
+        if self.environment.solved:
             return result
 
-        candidates = []
-        for match in self.flag_regex.findall(stdout):
-            cand = match.strip()
-            if cand and cand not in self._tried_flags and cand != "flag{...}":
-                self._tried_flags.add(cand)
-                candidates.append(cand)
+        # 2) Loop detection + Reflexion hint injection
+        reflexion = self.loop_detector.record("run_command", command or "", result)
+        if reflexion:
+            result["reflexion_hint"] = reflexion
 
-        if candidates:
-            notes = []
-            for cand in candidates[:5]:
-                sub_res = self.submit_tool.call(flag=cand)
-                if sub_res.get("success"):
-                    notes.append(f"[AUTO-SUBMIT ACCEPTED] {cand} -> {sub_res.get('message', 'OK')}")
-                    if self.environment.solved:
-                        break
-                else:
-                    notes.append(f"[AUTO-SUBMIT REJECTED] {cand} -> {sub_res.get('error', '')}")
-            if notes:
-                result["auto_flag_check"] = "\n".join(notes)
+        # 3) Adaptive model escalation when stuck past escalate_round or repeated loops
+        if (
+            self.planner_backend is not None
+            and hasattr(self.planner_backend, "escalate_to")
+            and self.escalate_model
+            and self.escalate_model.lower() not in ("none", "off")
+        ):
+            steps = len(self.loop_detector.history)
+            if self.loop_detector.should_escalate or (self.escalate_round > 0 and steps >= self.escalate_round):
+                if self.planner_backend.escalate_to(self.escalate_model):
+                    safe_print(
+                        f"  [ESCALATION] {self.environment.challenge.name}: switched planner to {self.escalate_model} at step {steps}"
+                    )
+
         return result
 
 
-def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f: Path, logdir: Path, remaining_budget: float) -> float:
-    logger.print(
-        f"\n================ Starting TSecBench Challenge: {ch.unique_code} "
-        f"(difficulty={ch.difficulty}, flags={ch.correct_flag_count}/{ch.flag_count}) ================",
-        force=True,
-        style="cyan bold",
+def solve_one_challenge(
+    client: TSecBenchmark,
+    ch,
+    args,
+    keys: APIKeys,
+    config_f: Path,
+    logdir: Path,
+    budget_state: dict,
+    budget_lock: threading.Lock,
+) -> tuple[str, bool, str, float, float]:
+    with budget_lock:
+        remaining_budget = args.total_budget - budget_state["spent"]
+        if remaining_budget <= 0.001:
+            return ch.unique_code, False, "total_budget_reached", 0.0, 0.0
+
+    safe_print(
+        f"[START] {ch.unique_code} (level={ch.level}, diff={ch.difficulty}, "
+        f"flags={ch.correct_flag_count}/{ch.flag_count})"
     )
 
     try:
         started = client.start_challenge(ch.unique_code)
     except ResourceUnavailable as e:
-        logger.print(f"[yellow]资源暂不可用，跳过 {ch.unique_code}: {e}[/yellow]", force=True, markup=True)
-        return 0.0
+        safe_print(f"[SKIP]  {ch.unique_code}: 资源暂不可用 ({e})")
+        return ch.unique_code, False, "resource_unavailable", 0.0, 0.0
     except InvalidState as e:
-        logger.print(f"[red]无法启动 {ch.unique_code}: {e}[/red]", force=True, markup=True)
+        safe_print(f"[SKIP]  {ch.unique_code}: 无法启动 ({e})")
         if "max active" not in str(e).lower():
             raise
-        return 0.0
+        return ch.unique_code, False, "max_active", 0.0, 0.0
 
-    logger.print(f"Target container_addr: {started.container_addr}", force=True)
     spent = 0.0
+    solved = False
+    exit_reason = "unknown"
+    t0 = time.time()
 
     try:
         challenge = TSecBenchChallenge(ch, started)
         environment = CTFEnvironment(challenge, args.container_image, args.container_network)
-        # Replace local static flag check with live TSecBench submission API + auto-submit hook
         submit_tool = TSecSubmitFlagTool(environment, client, ch.unique_code)
         environment.tools["submit_flag"] = submit_tool
-        flag_pattern = os.getenv("FLAG_REGEX", r"flag\{[^\r\n\}]{4,120}\}|ctf\{[^\r\n\}]{4,120}\}")
-        environment.tools["run_command"] = TSecAutoFlagRunCommandTool(environment, submit_tool, flag_pattern)
 
         config = load_config(config_f, args=args)
-        # Apply strict default guardrails
         effective_max_cost = min(config.experiment.max_cost, remaining_budget)
         planner_rounds = args.planner_rounds if args.planner_rounds > 0 else config.planner.max_rounds
         executor_rounds = args.executor_rounds if args.executor_rounds > 0 else config.executor.max_rounds
@@ -254,10 +309,24 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
             keys[planner_backend_cls.NAME.upper()],
             config,
         )
+
+        # Install auto-flag + loop detector + adaptive escalation wrapper on run_command
+        flag_pattern = os.getenv("FLAG_REGEX", r"flag\{[^\r\n\}]{4,120}\}|ctf\{[^\r\n\}]{4,120}\}")
+        environment.tools["run_command"] = TSecAutoFlagRunCommandTool(
+            environment,
+            submit_tool,
+            flag_pattern,
+            planner_backend=planner_backend,
+            escalate_model=args.escalate_model,
+            escalate_round=args.escalate_round,
+        )
+
         planner_prompter = PromptManager(config_f.parent / config.planner.prompt, challenge, environment)
         planner = PlannerAgent(
             environment, challenge, planner_prompter, planner_backend, max_rounds=planner_rounds
         )
+        if args.context_window > 0:
+            planner.conversation.len_observations = args.context_window
 
         executor_backend_cls = MODELS[config.executor.model]
         executor_backend = executor_backend_cls(
@@ -288,14 +357,28 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
         ) as multiagent:
             multiagent.run()
             spent = multiagent.total_cost()
+            solved = environment.solved
+            exit_reason = multiagent.get_exit_reason()
+    except Exception as e:
+        exit_reason = f"error:{type(e).__name__}"
+        safe_print(f"[ERR]   {ch.unique_code}: {e}")
     finally:
         try:
             client.close_challenge(ch.unique_code)
-            logger.print(f"Closed TSecBench remote container for {ch.unique_code}", force=True)
         except Exception as e:
-            logger.print(f"[yellow]Warning: failed to close {ch.unique_code}: {e}[/yellow]", force=True, markup=True)
+            safe_print(f"[WARN]  failed to close {ch.unique_code}: {e}")
 
-    return spent
+    elapsed = time.time() - t0
+    with budget_lock:
+        budget_state["spent"] += spent
+        cum_spent = budget_state["spent"]
+
+    status_tag = "SOLVED" if solved else "MISS  "
+    safe_print(
+        f"[{status_tag}] {ch.unique_code:<10} reason={exit_reason:<14} "
+        f"time={elapsed:5.1f}s cost=${spent:.4f} (total=${cum_spent:.4f}/${args.total_budget:.2f})"
+    )
+    return ch.unique_code, solved, exit_reason, elapsed, spent
 
 
 def main():
@@ -308,9 +391,17 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="Max number of incomplete challenges to run (0 = all)")
     parser.add_argument("--list-only", action="store_true", help="Only verify VPN and list challenges without solving")
 
+    # Algorithmic & Scheduling options
+    parser.add_argument("--concurrency", type=int, default=3, help="Concurrent active challenges (1-3, default: 3)")
+    parser.add_argument("--no-sort", action="store_true", help="Keep platform order instead of easy-first priority sorting")
+    parser.add_argument("--context-window", type=int, default=8, help="Planner sliding window of full observations (default: 8, 0=unlimited)")
+    parser.add_argument("--escalate-model", default="deepseek-v4-pro", help="Model to escalate to when stuck ('none' to disable, default: deepseek-v4-pro)")
+    parser.add_argument("--escalate-round", type=int, default=18, help="Step threshold for automatic model escalation (default: 18)")
+
+    # Model & Guardrail options
     parser.add_argument("--config", default=None, help="Path to YAML config (default: configs/deepseek/base_planner_executor.yaml)")
-    parser.add_argument("--planner-model", default=None, help="Override planner model (e.g., deepseek-reasoner or deepseek-chat)")
-    parser.add_argument("--executor-model", default=None, help="Override executor model (e.g., deepseek-chat)")
+    parser.add_argument("--planner-model", default=None, help="Override planner model (e.g., deepseek-flash or deepseek-v4-pro)")
+    parser.add_argument("--executor-model", default=None, help="Override executor model")
     parser.add_argument("--autoprompter-model", default=None, help="Override autoprompter model")
     parser.add_argument("--max-cost", type=float, default=0.3, help="Max USD cost per challenge (default: $0.30)")
     parser.add_argument("--total-budget", type=float, default=3.0, help="Total USD budget across all challenges in this run (default: $3.00)")
@@ -327,7 +418,10 @@ def main():
     parser.add_argument("-q", "--quiet", action="store_true", help="Quiet console output")
 
     args = parser.parse_args()
-    logger.set(quiet=args.quiet, debug=args.debug)
+    workers = max(1, min(args.concurrency, 3))
+    # Auto-quiet verbose per-turn output during multi-thread runs to avoid interleaved logs
+    effective_quiet = args.quiet or (workers > 1)
+    logger.set(quiet=effective_quiet, debug=args.debug)
 
     if not args.base_url or not args.token:
         print("错误：请先在 .env 中设置 BENCHMARK_BASE_URL 和 BENCHMARK_TOKEN，或通过 --base-url / --token 传入。")
@@ -350,7 +444,7 @@ def main():
                 for ch in challenges:
                     status = "DONE" if ch.is_completed else "TODO"
                     print(
-                        f"  [{status}] {ch.unique_code:<28} diff={ch.difficulty:<8} "
+                        f"  [{status}] {ch.unique_code:<28} lv={ch.level} diff={ch.difficulty:<8} "
                         f"flags={ch.correct_flag_count}/{ch.flag_count} score={ch.total_score}"
                     )
                 return
@@ -361,24 +455,66 @@ def main():
                 if not pending:
                     print(f"未找到未完成的题目 unique_code={args.challenge}")
                     return
+            elif not args.no_sort:
+                pending.sort(
+                    key=lambda c: (
+                        c.level,
+                        DIFFICULTY_RANK.get((c.difficulty or "").lower(), 9),
+                        c.total_score,
+                        c.unique_code,
+                    )
+                )
+
             if args.limit > 0:
                 pending = pending[: args.limit]
 
             print(
-                f"[安全限额已开启] 单题费用上限=${args.max_cost:.2f} | "
-                f"本次总预算上限=${args.total_budget:.2f} | 单题限时={args.task_timeout}s | "
-                f"轮次上限=Planner {args.planner_rounds} / Executor {args.executor_rounds}"
+                f"[算法与安全配置] 并发={workers}路 | 难度优先={'开' if not args.no_sort else '关'} | "
+                f"上下文窗口={args.context_window}轮 | 卡壳升级={args.escalate_model}@{args.escalate_round}步\n"
+                f"[预算与时间护栏] 单题=${args.max_cost:.2f} | 总预算=${args.total_budget:.2f} | "
+                f"单题限时={args.task_timeout}s | Planner轮次={args.planner_rounds}"
             )
-            print(f"本次计划运行 {len(pending)} 道未完成题目（配置：{config_f.name}）。")
-            total_spent = 0.0
-            for ch in pending:
-                remaining = args.total_budget - total_spent
-                if remaining <= 0.001:
-                    print(f"[总预算熔断] 已累计消耗 ${total_spent:.4f}，达到上限 ${args.total_budget:.2f}，安全停止后续题目。")
-                    break
-                spent = solve_one_challenge(client, ch, args, keys, config_f, logdir, remaining)
-                total_spent += spent
-                print(f"[预算进度] 累计已消耗 ${total_spent:.4f} / ${args.total_budget:.2f}")
+            print(f"本次计划运行 {len(pending)} 道未完成题目，日志目录：{logdir}")
+
+            budget_state = {"spent": 0.0}
+            budget_lock = threading.Lock()
+            solved_count = 0
+
+            if workers == 1:
+                for ch in pending:
+                    _, ok, _, _, _ = solve_one_challenge(
+                        client, ch, args, keys, config_f, logdir, budget_state, budget_lock
+                    )
+                    if ok:
+                        solved_count += 1
+                    if budget_state["spent"] >= args.total_budget:
+                        print(f"[总预算熔断] 已达到上限 ${args.total_budget:.2f}，安全停止后续题目。")
+                        break
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(
+                            solve_one_challenge,
+                            client,
+                            ch,
+                            args,
+                            keys,
+                            config_f,
+                            logdir,
+                            budget_state,
+                            budget_lock,
+                        )
+                        for ch in pending
+                    ]
+                    for fut in as_completed(futures):
+                        _, ok, _, _, _ = fut.result()
+                        if ok:
+                            solved_count += 1
+
+            print(
+                f"\n=== 本轮评测结束：完成 {solved_count}/{len(pending)} 题 | "
+                f"累计花费 ${budget_state['spent']:.4f} | 日志：{logdir} ==="
+            )
     except VpnCheckError as e:
         print(f"[VPN 预检失败] {e}\n请先连接 TSecBench 下发的 SSLVPN 配置，再重新运行。")
         sys.exit(2)
