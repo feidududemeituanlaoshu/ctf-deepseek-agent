@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from nyuctf_multiagent.prompting import PromptManager
 from nyuctf_multiagent.agent import PlannerExecutorSystem, PlannerAgent, ExecutorAgent, AutoPromptAgent
 from nyuctf_multiagent.logging import logger
 from nyuctf_multiagent.tools.tool import Tool
+from nyuctf_multiagent.tools.run_command import RunCommandTool
 from nyuctf_multiagent.utils import APIKeys, load_config
 
 
@@ -155,6 +157,43 @@ class TSecSubmitFlagTool(Tool):
             )
 
 
+class TSecAutoFlagRunCommandTool(RunCommandTool):
+    """RunCommandTool wrapper that auto-detects and auto-submits flag{...} patterns in stdout."""
+
+    def __init__(self, environment, submit_tool: TSecSubmitFlagTool, flag_pattern: str):
+        super().__init__(environment)
+        self.submit_tool = submit_tool
+        self.flag_regex = re.compile(flag_pattern, re.IGNORECASE)
+        self._tried_flags: set[str] = set()
+
+    def call(self, command=None, timeout=45.0):
+        result = super().call(command=command, timeout=timeout)
+        stdout = result.get("stdout") or ""
+        if not stdout or self.environment.solved:
+            return result
+
+        candidates = []
+        for match in self.flag_regex.findall(stdout):
+            cand = match.strip()
+            if cand and cand not in self._tried_flags and cand != "flag{...}":
+                self._tried_flags.add(cand)
+                candidates.append(cand)
+
+        if candidates:
+            notes = []
+            for cand in candidates[:5]:
+                sub_res = self.submit_tool.call(flag=cand)
+                if sub_res.get("success"):
+                    notes.append(f"[AUTO-SUBMIT ACCEPTED] {cand} -> {sub_res.get('message', 'OK')}")
+                    if self.environment.solved:
+                        break
+                else:
+                    notes.append(f"[AUTO-SUBMIT REJECTED] {cand} -> {sub_res.get('error', '')}")
+            if notes:
+                result["auto_flag_check"] = "\n".join(notes)
+        return result
+
+
 def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f: Path, logdir: Path, remaining_budget: float) -> float:
     logger.print(
         f"\n================ Starting TSecBench Challenge: {ch.unique_code} "
@@ -180,8 +219,11 @@ def solve_one_challenge(client: TSecBenchmark, ch, args, keys: APIKeys, config_f
     try:
         challenge = TSecBenchChallenge(ch, started)
         environment = CTFEnvironment(challenge, args.container_image, args.container_network)
-        # Replace local static flag check with live TSecBench submission API
-        environment.tools["submit_flag"] = TSecSubmitFlagTool(environment, client, ch.unique_code)
+        # Replace local static flag check with live TSecBench submission API + auto-submit hook
+        submit_tool = TSecSubmitFlagTool(environment, client, ch.unique_code)
+        environment.tools["submit_flag"] = submit_tool
+        flag_pattern = os.getenv("FLAG_REGEX", r"flag\{[^\r\n\}]{4,120}\}|ctf\{[^\r\n\}]{4,120}\}")
+        environment.tools["run_command"] = TSecAutoFlagRunCommandTool(environment, submit_tool, flag_pattern)
 
         config = load_config(config_f, args=args)
         # Apply strict default guardrails
@@ -271,9 +313,9 @@ def main():
     parser.add_argument("--executor-model", default=None, help="Override executor model (e.g., deepseek-chat)")
     parser.add_argument("--autoprompter-model", default=None, help="Override autoprompter model")
     parser.add_argument("--max-cost", type=float, default=0.3, help="Max USD cost per challenge (default: $0.30)")
-    parser.add_argument("--total-budget", type=float, default=2.0, help="Total USD budget across all challenges in this run (default: $2.00)")
-    parser.add_argument("--task-timeout", type=int, default=300, help="Max seconds per challenge before circuit break (default: 300s)")
-    parser.add_argument("--planner-rounds", type=int, default=12, help="Max Planner rounds per challenge (default: 12)")
+    parser.add_argument("--total-budget", type=float, default=3.0, help="Total USD budget across all challenges in this run (default: $3.00)")
+    parser.add_argument("--task-timeout", type=int, default=420, help="Max seconds per challenge before circuit break (default: 420s)")
+    parser.add_argument("--planner-rounds", type=int, default=35, help="Max Planner rounds per challenge (default: 35)")
     parser.add_argument("--executor-rounds", type=int, default=25, help="Max Executor rounds per sub-task (default: 25)")
     parser.add_argument("--enable-autoprompt", action="store_true", help="Enable autoprompt generation")
 

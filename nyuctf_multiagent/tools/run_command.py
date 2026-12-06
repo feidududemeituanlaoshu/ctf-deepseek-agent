@@ -5,16 +5,25 @@ from .tool import Tool, ToolResult
 
 class RunCommandTool(Tool):
     NAME = "run_command"
-    DESCRIPTION = "Run a shell command in the Docker container. Returns stdout, stderr, returncode, and timed_out."
+    DESCRIPTION = "Run a shell command in the Docker container. Returns stdout, stderr, returncode, and timed_out. Keep commands non-interactive and fast (max timeout 60s)."
     PARAMETERS = {
         "command": ("string", "the command to run"),
-        "timeout": ("number", "timeout in seconds (default 300)")
+        "timeout": ("number", "timeout in seconds (default 45, max 60)")
     }
     REQUIRED_PARAMETERS = {"command"}
+    MAX_OUTPUT_CHARS = 6000
 
     def __init__(self, environment):
         super().__init__()
         self.environment = environment
+
+    @classmethod
+    def _truncate(cls, text):
+        if text is None or len(text) <= cls.MAX_OUTPUT_CHARS:
+            return text
+        half = cls.MAX_OUTPUT_CHARS // 2
+        omitted = len(text) - cls.MAX_OUTPUT_CHARS
+        return f"{text[:half]}\n\n... [truncated {omitted} chars; use grep/head/tail to inspect specific parts] ...\n\n{text[-half:]}"
 
     @staticmethod
     def _clean(text):
@@ -26,31 +35,33 @@ class RunCommandTool(Tool):
             print(f"{type(text)} cannot be decoded, check the text format! \nTrack: {e}")
             return None
 
-    def call(self, command=None, timeout=300.0):
+    def call(self, command=None, timeout=45.0):
         if command is None:
             return {"error": "No command provided"}
 
+        effective_timeout = min(max(float(timeout or 45.0), 1.0), 60.0)
         p = subprocess.Popen(
             ['docker', 'exec', self.environment.container, 'bash', '-c', command],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE
         )
         try:
-            stdout, stderr = p.communicate(timeout=timeout)
-            out = self._clean(stdout)
-            err = self._clean(stderr)
+            stdout, stderr = p.communicate(timeout=effective_timeout)
+            out = self._truncate(self._clean(stdout))
+            err = self._truncate(self._clean(stderr))
             return {"stdout": out, "stderr": err, "returncode": p.returncode, "timed_out": False}
-        except subprocess.TimeoutExpired as e:
+        except subprocess.TimeoutExpired:
             p.kill()
-            stdout, stderr = p.communicate(timeout=timeout)     
-            out = self._clean(stdout)
-            err = self._clean(stderr) 
-            # out = self._clean(e.stdout)
-            # err = self._clean(e.stderr)
+            try:
+                stdout, stderr = p.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = b"", b""
+            out = self._truncate(self._clean(stdout))
+            err = self._truncate(self._clean(stderr))
             return {"stdout": out, "stderr": err, "returncode": None, "timed_out": True}
         except subprocess.CalledProcessError as e:
-            out = self._clean(e.stdout)
-            err = self._clean(e.stderr)
+            out = self._truncate(self._clean(e.stdout))
+            err = self._truncate(self._clean(e.stderr))
             return {"stdout": out, "stderr": err, "returncode": e.returncode, "timed_out": False}
 
     def print_tool_call(self, tool_call):

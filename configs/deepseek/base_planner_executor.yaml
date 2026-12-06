@@ -11,6 +11,9 @@ planner:
   prompt: prompts/base_planner_prompt.yaml
   toolset:
     - run_command
+    - create_file
+    - decompile
+    - disassemble
     - submit_flag
     - giveup
     - delegate
@@ -37,5 +40,6 @@ autoprompter:
   toolset:
     - run_command
     - generate_prompt
+
 
 
