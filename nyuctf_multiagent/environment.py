@@ -46,7 +46,11 @@ class CTFEnvironment:
         cmd = ["docker", "run", "-d", "--rm", 
                "--network", self.network, "--platform", "linux/amd64",
                self.container_image]
-        output = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        try:
+            output = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as e:
+            detail = (e.stderr or e.stdout or "").strip()
+            raise RuntimeError(f"docker run failed (exit {e.returncode}): {detail}") from e
         self.container = output.stdout.strip()
         logger.debug_message(f"...started {self.container}")
 

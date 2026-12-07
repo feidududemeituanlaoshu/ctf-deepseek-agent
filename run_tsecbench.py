@@ -395,7 +395,7 @@ def main():
     parser.add_argument("--concurrency", type=int, default=3, help="Concurrent active challenges (1-3, default: 3)")
     parser.add_argument("--no-sort", action="store_true", help="Keep platform order instead of easy-first priority sorting")
     parser.add_argument("--context-window", type=int, default=8, help="Planner sliding window of full observations (default: 8, 0=unlimited)")
-    parser.add_argument("--escalate-model", default="deepseek-v4-pro", help="Model to escalate to when stuck ('none' to disable, default: deepseek-v4-pro)")
+    parser.add_argument("--escalate-model", default="none", help="Model to escalate to when stuck ('none' to disable, default: none)")
     parser.add_argument("--escalate-round", type=int, default=18, help="Step threshold for automatic model escalation (default: 18)")
 
     # Model & Guardrail options
