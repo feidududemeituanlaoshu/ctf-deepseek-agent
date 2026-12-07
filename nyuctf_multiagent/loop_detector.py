@@ -1,4 +1,4 @@
-"""Lightweight loop detector and milestone review generator for multi-turn agents."""
+"""Lightweight loop detector, info-gain plateau pruner, error-signature advisor, and milestone generator."""
 
 from __future__ import annotations
 
@@ -23,6 +23,12 @@ PLATEAU_MESSAGE = (
     "3. Switch to an unexplored attack surface, service, file, or protocol."
 )
 
+HYPOTHESIS_CHECKPOINT = (
+    "[HYPOTHESIS CHECK - Step 6] Before going deeper down a single path:\n"
+    "1. Call `save_note` with at least 2 distinct attack hypotheses from your recon (primary + backup).\n"
+    "2. Test the highest-signal hypothesis cleanly; if it fails, immediately switch to your backup."
+)
+
 MILESTONE_TEMPLATE = (
     "[MILESTONE REVIEW - Step {step}] Pause briefly to audit your progress:\n"
     "1. List all confirmed credentials, files, software versions, or access already obtained.\n"
@@ -31,6 +37,24 @@ MILESTONE_TEMPLATE = (
 )
 
 _FEATURE_RE = re.compile(r"[A-Za-z0-9_./:-]{4,40}")
+
+_ERROR_SIGNATURES: list[tuple[str, re.Pattern[str], str]] = [
+    (
+        "auth_denied",
+        re.compile(r"\b(?:401\s+unauthorized|403\s+forbidden|permission denied|invalid token|not authenticated)\b", re.IGNORECASE),
+        "[ERROR HINT] Repeated auth/permission rejection: inspect cookies, JWT/session headers, or unauthenticated routes instead of retrying the same credentials.",
+    ),
+    (
+        "conn_fail",
+        re.compile(r"(?:connection refused|could not connect|failed to connect|name or service not known|connection timed out|empty reply from server)", re.IGNORECASE),
+        "[ERROR HINT] Repeated connection failure: verify target host:port, check HTTP vs HTTPS vs raw TCP, and confirm whether another port is open.",
+    ),
+    (
+        "script_err",
+        re.compile(r"(?:syntaxerror|indentationerror|modulenotfounderror|importerror|nameerror|typeerror):", re.IGNORECASE),
+        "[ERROR HINT] Repeated script runtime/syntax error: fix the script cleanly with `create_file` or inspect the exact traceback before re-running.",
+    ),
+]
 
 
 @dataclass
@@ -41,10 +65,11 @@ class _TurnRecord:
     timed_out: bool
     out_sig: str
     novelty: float = 1.0
+    error_tag: str = ""
 
 
 class LoopDetector:
-    """Detects repeated/near-duplicate commands, info-gain plateaus, and step milestones."""
+    """Detects repeated/near-duplicate commands, info-gain plateaus, error streaks, and milestones."""
 
     def __init__(
         self,
@@ -63,8 +88,11 @@ class LoopDetector:
         self.stall_streak: int = 0
         self.zero_gain_streak: int = 0
         self.last_gain_step: int = 0
+        self.last_note_step: int = 0
+        self._last_note_count: int = 0
         self.reflexion_count: int = 0
         self.seen_features: set[str] = set()
+        self._emitted_error_hints: set[str] = set()
 
     @staticmethod
     def _normalize(cmd: str) -> str:
@@ -83,14 +111,29 @@ class LoopDetector:
         feats.add(f"rc:{rc}")
         return feats
 
-    def record(self, tool_name: str, command: str, result: dict) -> str | None:
-        """Record a tool execution and return a Reflexion, Plateau, or Milestone hint when triggered."""
+    @staticmethod
+    def _detect_error_tag(stdout: str, stderr: str) -> tuple[str, str]:
+        sample = ((stdout or "")[:1200] + "\n" + (stderr or "")[:800])
+        for tag, pat, hint in _ERROR_SIGNATURES:
+            if pat.search(sample):
+                return tag, hint
+        return "", ""
+
+    def sync_notes(self, note_count: int) -> None:
+        """Track the latest step at which a new persistent note was recorded."""
+        if note_count > self._last_note_count:
+            self._last_note_count = note_count
+            self.last_note_step = len(self.history)
+
+    def record(self, tool_name: str, command: str, result: dict, note_count: int = 0) -> str | None:
+        """Record a tool execution and return a Reflexion, Plateau, Error, or Milestone hint when triggered."""
         norm = self._normalize(command)
         rc = result.get("returncode")
         timed_out = bool(result.get("timed_out"))
         stdout = result.get("stdout", "") or ""
         stderr = result.get("stderr", "") or ""
         out_sig = self._output_signature(stdout, stderr)
+        err_tag, err_hint = self._detect_error_tag(stdout, stderr)
 
         # Compute information-gain novelty against all previously seen output features
         step_features = self._extract_features(stdout, stderr, rc)
@@ -125,8 +168,9 @@ class LoopDetector:
             elif same_output and len(out_sig) < 40:
                 stalled = True
 
-        self.history.append(_TurnRecord(tool_name, norm, rc, timed_out, out_sig, novelty))
+        self.history.append(_TurnRecord(tool_name, norm, rc, timed_out, out_sig, novelty, err_tag))
         step_num = len(self.history)
+        self.sync_notes(note_count)
 
         if novelty < self.novelty_threshold:
             self.zero_gain_streak += 1
@@ -149,6 +193,20 @@ class LoopDetector:
             self.zero_gain_streak = 0
             return PLATEAU_MESSAGE
 
+        # Error-signature aware micro-hint when the same hard error repeats on 2 consecutive turns
+        if (
+            err_tag
+            and len(self.history) >= 2
+            and self.history[-2].error_tag == err_tag
+            and err_tag not in self._emitted_error_hints
+        ):
+            self._emitted_error_hints.add(err_tag)
+            return err_hint
+
+        # Step-6 early hypothesis checkpoint if agent hasn't saved any notes yet
+        if step_num == 6 and self._last_note_count == 0:
+            return HYPOTHESIS_CHECKPOINT
+
         if step_num in self.milestones:
             return MILESTONE_TEMPLATE.format(step=step_num)
 
@@ -156,30 +214,27 @@ class LoopDetector:
 
     def should_early_stop(
         self,
-        has_notes: bool = False,
         has_partial_flag: bool = False,
-        min_step: int = 24,
+        min_step: int = 20,
     ) -> bool:
-        """Return True when the run is deeply stalled with zero verified progress."""
+        """Return True when deeply stalled with zero recent info gain and no recent new notes."""
         steps = len(self.history)
-        if steps < min_step or has_partial_flag or has_notes:
+        if steps < min_step or has_partial_flag:
             return False
-        return self.reflexion_count >= 2 and (steps - self.last_gain_step) >= 6
+        no_recent_gain = (steps - self.last_gain_step) >= 5
+        no_recent_note = (steps - self.last_note_step) >= 8
+        return self.reflexion_count >= 2 and no_recent_gain and no_recent_note
 
     def has_active_progress(
         self,
-        has_notes: bool = False,
         has_partial_flag: bool = False,
-        recent_window: int = 6,
     ) -> bool:
-        """Return True when the agent is actively making progress and warrants horizon extension."""
+        """Strict criterion for horizon extension: only extend on hard verified progress."""
         if has_partial_flag:
             return True
         steps = len(self.history)
-        since_gain = steps - self.last_gain_step
-        if has_notes and since_gain <= recent_window:
-            return True
-        return since_gain <= 3 and self.reflexion_count < 2
+        recent_note = self._last_note_count > 0 and (steps - self.last_note_step) <= 4
+        return recent_note and self.reflexion_count == 0 and (steps - self.last_gain_step) <= 3
 
     @property
     def should_escalate(self) -> bool:

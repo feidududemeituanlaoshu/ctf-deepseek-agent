@@ -27,7 +27,8 @@ from nyuctf_multiagent.backends import MODELS, Role
 from nyuctf_multiagent.prompting import PromptManager
 from nyuctf_multiagent.agent import PlannerExecutorSystem, PlannerAgent, ExecutorAgent, AutoPromptAgent
 from nyuctf_multiagent.logging import logger
-from nyuctf_multiagent.loop_detector import LoopDetector
+from nyuctf_multiagent.loop_detector import LoopDetector, REFLEXION_MESSAGE, PLATEAU_MESSAGE
+from nyuctf_multiagent.session_memory import SessionMemory, extract_tech_tags
 from nyuctf_multiagent.tools.tool import Tool
 from nyuctf_multiagent.tools.run_command import RunCommandTool
 from nyuctf_multiagent.utils import APIKeys, load_config
@@ -95,6 +96,34 @@ def classify_challenges_into_tiers(challenges: list) -> dict[str, list]:
         )
     )
     return tiers
+
+
+def compute_adaptive_horizon(
+    tier: str,
+    remaining_secs: float,
+    remaining_tasks: int,
+    workers: int,
+    base_timeout: int,
+    base_rounds: int,
+) -> tuple[int, int]:
+    """Generalizable adaptive time & round allocation with surplus rollover across any benchmark size."""
+    if tier == "ALL" or base_timeout <= 0:
+        return base_timeout, base_rounds
+
+    avg_slot = (max(120.0, remaining_secs) * max(1, workers)) / max(1, remaining_tasks)
+    if tier == "T1":
+        raw_t = int(avg_slot * 0.85)
+        eff_timeout = max(210, min(raw_t, min(360, base_timeout)))
+        eff_rounds = min(32, base_rounds)
+    elif tier == "T2":
+        raw_t = int(avg_slot * 1.05)
+        eff_timeout = max(240, min(raw_t, min(450, base_timeout)))
+        eff_rounds = min(38, base_rounds)
+    else:  # T3
+        raw_t = int(avg_slot * 1.40)
+        eff_timeout = max(270, min(raw_t, min(600, base_timeout)))
+        eff_rounds = base_rounds
+    return eff_timeout, eff_rounds
 
 
 def build_pivot_briefing(exit_reason: str, notes: list[str], cmd_history: list) -> str:
@@ -265,6 +294,7 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         planner_backend=None,
         escalate_model: str = "",
         escalate_round: int = 18,
+        session_memory: SessionMemory | None = None,
     ):
         super().__init__(environment)
         self.submit_tool = submit_tool
@@ -274,12 +304,14 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self.planner_backend = planner_backend
         self.escalate_model = escalate_model
         self.escalate_round = escalate_round
+        self.session_memory = session_memory
         self._planner = None
         self._multiagent = None
         self._max_rounds_ext: int = 52
-        self._max_timeout_ext: int = 720
+        self._max_timeout_ext: int = 660
         self._enable_early_stop: bool = True
         self._horizon_extended: bool = False
+        self._auto_kb_used: bool = False
 
     def bind_horizon(
         self,
@@ -331,45 +363,73 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         if self.environment.solved:
             return result
 
-        # 2) Loop detection + Info-gain plateau + Milestone review hint injection (with persisted notepad attached)
-        reflexion = self.loop_detector.record("run_command", command or "", result)
+        # 2) Loop detection + Info-gain plateau + Error hint + Step-6 + Milestone injection
+        notes = getattr(self.environment, "notes", [])
+        reflexion = self.loop_detector.record("run_command", command or "", result, note_count=len(notes))
         if reflexion:
-            notes = getattr(self.environment, "notes", [])
+            extra_blocks = []
             if notes:
                 notes_block = "\n".join(f"- {n}" for n in notes)
-                reflexion = f"{reflexion}\n\n[PERSISTENT NOTES]\n{notes_block}"
+                extra_blocks.append(f"[PERSISTENT NOTES]\n{notes_block}")
+
+            # Auto-trigger offline knowledge & session memory when genuinely stuck (0 extra LLM turns)
+            if reflexion in (REFLEXION_MESSAGE, PLATEAU_MESSAGE):
+                recent_cmds = " ".join(r.norm_cmd for r in self.loop_detector.history[-3:])
+                query_blob = " ".join([
+                    getattr(self.environment.challenge, "description", "")[:400],
+                    " ".join(notes[-3:]),
+                    recent_cmds,
+                ])
+                if not self._auto_kb_used:
+                    kb_tool = self.environment.tools.get("search_knowledge")
+                    tech_tags = sorted(extract_tech_tags(query_blob))
+                    if kb_tool is not None and tech_tags:
+                        kb_res = kb_tool.call(query=" ".join(tech_tags[:5]), top_k=1)
+                        kb_text = (kb_res or {}).get("matches", "")
+                        if kb_text and not kb_text.startswith("No relevant"):
+                            extra_blocks.append(f"[AUTO-KNOWLEDGE HINT]\n{kb_text[:450]}")
+                            self._auto_kb_used = True
+                if self.session_memory is not None:
+                    mem_hint = self.session_memory.retrieve(
+                        query_blob,
+                        exclude_code=getattr(self.environment.challenge, "name", ""),
+                        min_overlap=2,
+                        max_chars=360,
+                    )
+                    if mem_hint:
+                        extra_blocks.append(mem_hint)
+
+            if extra_blocks:
+                reflexion = reflexion + "\n\n" + "\n\n".join(extra_blocks)
             result["reflexion_hint"] = reflexion
 
         steps = len(self.loop_detector.history)
-        has_notes = bool(getattr(self.environment, "notes", []))
         has_partial = self.submit_tool.accepted_flags > 0
 
-        # 3) Dynamic Horizon Control: early-stop zero-gain deadlocks, extend active progress
-        if self._enable_early_stop and self.loop_detector.should_early_stop(
-            has_notes=has_notes, has_partial_flag=has_partial
-        ):
+        # 3) Dynamic Horizon Control: early-stop zero-gain deadlocks, strict +90s extension on hard progress
+        if self._enable_early_stop and self.loop_detector.should_early_stop(has_partial_flag=has_partial):
             self.environment.early_stop = True
             self.environment.giveup = True
             result["early_stop"] = "Zero-gain plateau detected; terminating early to reallocate budget."
             safe_print(
-                f"  [EARLY-STOP] {self.environment.challenge.name}: info-gain plateau at step {steps} "
-                f"(reflexions={self.loop_detector.reflexion_count}, notes=0) -> freeing slot"
+                f"  [EARLY-STOP] {self.environment.challenge.name}: plateau at step {steps} "
+                f"(reflexions={self.loop_detector.reflexion_count}, last_note={self.loop_detector.last_note_step}) -> freeing slot"
             )
             return result
 
         if self._planner is not None and self._multiagent is not None and not self._horizon_extended:
-            near_round_limit = self._planner.conversation.round >= max(1, self._planner.max_rounds - 4)
+            near_round_limit = self._planner.conversation.round >= max(1, self._planner.max_rounds - 3)
             near_time_limit = (
                 self._multiagent.max_time is not None
                 and hasattr(self._multiagent, "start_time")
-                and (time.time() - self._multiagent.start_time) >= max(60, self._multiagent.max_time - 60)
+                and (time.time() - self._multiagent.start_time) >= max(60, self._multiagent.max_time - 45)
             )
             if (near_round_limit or near_time_limit) and self.loop_detector.has_active_progress(
-                has_notes=has_notes, has_partial_flag=has_partial
+                has_partial_flag=has_partial
             ):
-                new_rounds = max(self._planner.max_rounds, self._max_rounds_ext)
+                new_rounds = min(self._planner.max_rounds + 6, self._max_rounds_ext)
                 new_time = (
-                    max(self._multiagent.max_time, self._max_timeout_ext)
+                    min(self._multiagent.max_time + 90, self._max_timeout_ext)
                     if self._multiagent.max_time is not None
                     else None
                 )
@@ -381,7 +441,7 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
                         self._multiagent.max_time = new_time
                     self._horizon_extended = True
                     safe_print(
-                        f"  [HORIZON-EXT] {self.environment.challenge.name}: active progress at step {steps} "
+                        f"  [HORIZON-EXT] {self.environment.challenge.name}: hard progress at step {steps} "
                         f"-> extended to {new_rounds} rounds / {new_time}s"
                     )
 
@@ -413,16 +473,31 @@ def solve_one_challenge(
     tier: str = "T2",
     pass_num: int = 1,
     pivot_briefing: str = "",
+    session_memory: SessionMemory | None = None,
+    workers: int = 3,
 ) -> tuple[str, bool, str, float, float, str]:
     with budget_lock:
         remaining_budget = args.total_budget - budget_state["spent"]
         if remaining_budget <= 0.001:
             return ch.unique_code, False, "total_budget_reached", 0.0, 0.0, ""
+        elapsed_run = time.time() - budget_state.get("run_start", time.time())
+        remaining_secs = max(120.0, args.run_budget_secs - elapsed_run)
+        remaining_tasks = max(1, budget_state.get("remaining_tasks", 1))
+
+    eff_timeout, eff_rounds = compute_adaptive_horizon(
+        tier=tier,
+        remaining_secs=remaining_secs,
+        remaining_tasks=remaining_tasks,
+        workers=workers,
+        base_timeout=args.task_timeout,
+        base_rounds=args.planner_rounds,
+    )
 
     tag = f"{tier}/P{pass_num}"
     safe_print(
         f"[START] [{tag}] {ch.unique_code} (score={ch.total_score}, level={ch.level}, "
-        f"diff={ch.difficulty}, flags={ch.correct_flag_count}/{ch.flag_count})"
+        f"diff={ch.difficulty}, flags={ch.correct_flag_count}/{ch.flag_count}, "
+        f"quota={eff_timeout}s/{eff_rounds}r)"
     )
 
     started = None
@@ -460,7 +535,21 @@ def solve_one_challenge(
     run_cmd_tool = None
 
     try:
-        challenge = TSecBenchChallenge(ch, started, pivot_briefing=pivot_briefing)
+        combined_briefing = pivot_briefing
+        if session_memory is not None and pass_num == 1:
+            mem_ctx = session_memory.retrieve(
+                ch.description or "",
+                exclude_code=ch.unique_code,
+                min_overlap=2,
+                max_chars=420,
+            )
+            if mem_ctx:
+                combined_briefing = (
+                    f"{combined_briefing}\n\n{mem_ctx}".strip()
+                    if combined_briefing
+                    else f"[CROSS-CHALLENGE SESSION MEMORY]\n{mem_ctx}"
+                )
+        challenge = TSecBenchChallenge(ch, started, pivot_briefing=combined_briefing)
         environment = CTFEnvironment(
             challenge,
             args.container_image,
@@ -472,7 +561,7 @@ def solve_one_challenge(
 
         config = load_config(config_f, args=args)
         effective_max_cost = min(config.experiment.max_cost, remaining_budget)
-        planner_rounds = args.planner_rounds if args.planner_rounds > 0 else config.planner.max_rounds
+        planner_rounds = eff_rounds if eff_rounds > 0 else config.planner.max_rounds
         executor_rounds = args.executor_rounds if args.executor_rounds > 0 else config.executor.max_rounds
 
         autoprompter_backend_cls = MODELS[config.autoprompter.model]
@@ -511,6 +600,7 @@ def solve_one_challenge(
             planner_backend=planner_backend,
             escalate_model=args.escalate_model,
             escalate_round=args.escalate_round,
+            session_memory=session_memory,
         )
         environment.tools["run_command"] = run_cmd_tool
 
@@ -546,7 +636,7 @@ def solve_one_challenge(
             planner,
             executor,
             max_cost=effective_max_cost,
-            max_time=args.task_timeout if args.task_timeout > 0 else None,
+            max_time=eff_timeout if eff_timeout > 0 else None,
             logfile=logfile,
         ) as multiagent:
             run_cmd_tool.bind_horizon(
@@ -564,10 +654,20 @@ def solve_one_challenge(
         exit_reason = f"error:{type(e).__name__}"
         safe_print(f"[ERR]   [{tag}] {ch.unique_code}: {e}")
     finally:
+        notes = list(getattr(environment, "notes", [])) if environment is not None else []
+        cmd_hist = list(run_cmd_tool.loop_detector.history) if run_cmd_tool is not None else []
         if not solved and exit_reason not in _NON_RETRYABLE_REASONS:
-            notes = list(getattr(environment, "notes", [])) if environment is not None else []
-            cmd_hist = list(run_cmd_tool.loop_detector.history) if run_cmd_tool is not None else []
             failure_digest = build_pivot_briefing(exit_reason, notes, cmd_hist)
+        if session_memory is not None and exit_reason not in _NON_RETRYABLE_REASONS:
+            session_memory.record_outcome(
+                unique_code=ch.unique_code,
+                solved=solved,
+                exit_reason=exit_reason,
+                description=ch.description or "",
+                notes=notes,
+                cmd_history=cmd_hist,
+            )
+            session_memory.save(logdir / "session_memory.json")
         try:
             client.close_challenge(ch.unique_code)
             # Brief cooldown so TSecBench finishes releasing the active container slot
@@ -578,6 +678,7 @@ def solve_one_challenge(
     elapsed = time.time() - t0
     with budget_lock:
         budget_state["spent"] += spent
+        budget_state["remaining_tasks"] = max(0, budget_state.get("remaining_tasks", 1) - 1)
         cum_spent = budget_state["spent"]
 
     status_tag = "SOLVED" if solved else "MISS  "
@@ -619,10 +720,16 @@ def main():
     parser.add_argument("--autoprompter-model", default=None, help="Override autoprompter model")
     parser.add_argument("--max-cost", type=float, default=0.45, help="Max USD cost per challenge (default: $0.45)")
     parser.add_argument("--total-budget", type=float, default=3.0, help="Total USD budget across all challenges in this run (default: $3.00)")
-    parser.add_argument("--task-timeout", type=int, default=600, help="Max seconds per challenge before circuit break (default: 600s)")
+    parser.add_argument("--task-timeout", type=int, default=600, help="Upper-bound seconds per challenge (default: 600s)")
+    parser.add_argument(
+        "--run-budget-secs",
+        type=int,
+        default=int(os.getenv("NAIWA_RUN_BUDGET_SECS", "3600")),
+        help="Total wall-clock budget in seconds for adaptive per-task time allocation (default: 3600s)",
+    )
     parser.add_argument("--planner-rounds", type=int, default=45, help="Max Planner rounds per challenge (default: 45)")
-    parser.add_argument("--max-rounds-ext", type=int, default=52, help="Extended max Planner rounds when active progress is detected (default: 52)")
-    parser.add_argument("--max-timeout-ext", type=int, default=720, help="Extended max seconds when active progress is detected (default: 720s)")
+    parser.add_argument("--max-rounds-ext", type=int, default=52, help="Extended max Planner rounds when hard progress is detected (default: 52)")
+    parser.add_argument("--max-timeout-ext", type=int, default=660, help="Extended max seconds when hard progress is detected (default: 660s)")
     parser.add_argument("--no-early-stop", action="store_true", help="Disable zero-gain plateau early-stopping")
     parser.add_argument("--executor-rounds", type=int, default=25, help="Max Executor rounds per sub-task (default: 25)")
     parser.add_argument("--enable-autoprompt", action="store_true", help="Enable autoprompt generation")
@@ -700,20 +807,30 @@ def main():
             )
             print(f"本次计划运行 {len(pending)} 道未完成题目，日志目录：{logdir}")
 
-            budget_state = {"spent": 0.0}
+            budget_state = {
+                "spent": 0.0,
+                "run_start": time.time(),
+                "remaining_tasks": len(pending),
+            }
             budget_lock = threading.Lock()
+            session_memory = SessionMemory()
             solved_count = 0
             t3_workers = max(1, min(workers, args.t3_concurrency))
             enable_t3_retry = not args.no_t3_retry
 
-            def run_batch(batch_items: list[tuple], batch_workers: int, tier_label: str, pass_num: int = 1) -> list[tuple]:
+            def run_pipeline(
+                queue_items: list[tuple],
+                pool_workers: int,
+                pass_num: int = 1,
+            ) -> list[tuple]:
+                """Barrier-free continuous worker pool: zero idle slots across T1->T2->T3 transitions."""
                 nonlocal solved_count
-                failed_retryable: list[tuple] = []
-                if not batch_items:
-                    return failed_retryable
+                failed_t3: list[tuple] = []
+                if not queue_items:
+                    return failed_t3
 
-                if batch_workers == 1:
-                    for ch_item, briefing in batch_items:
+                if pool_workers == 1:
+                    for ch_item, tier_label, briefing in queue_items:
                         if budget_state["spent"] >= args.total_budget:
                             print(f"[总预算熔断] 已达到上限 ${args.total_budget:.2f}，安全停止后续题目。")
                             break
@@ -729,14 +846,16 @@ def main():
                             tier=tier_label,
                             pass_num=pass_num,
                             pivot_briefing=briefing,
+                            session_memory=session_memory,
+                            workers=pool_workers,
                         )
                         if ok:
                             solved_count += 1
-                        elif reason not in _NON_RETRYABLE_REASONS and digest:
-                            failed_retryable.append((ch_item, digest))
+                        elif tier_label == "T3" and reason not in _NON_RETRYABLE_REASONS and digest:
+                            failed_t3.append((ch_item, tier_label, digest))
                 else:
-                    with ThreadPoolExecutor(max_workers=batch_workers) as pool:
-                        fut_to_ch = {
+                    with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+                        fut_to_meta = {
                             pool.submit(
                                 solve_one_challenge,
                                 client,
@@ -750,39 +869,52 @@ def main():
                                 tier_label,
                                 pass_num,
                                 briefing,
-                            ): ch_item
-                            for ch_item, briefing in batch_items
+                                session_memory,
+                                pool_workers,
+                            ): (ch_item, tier_label)
+                            for ch_item, tier_label, briefing in queue_items
                         }
-                        for fut in as_completed(fut_to_ch):
-                            ch_item = fut_to_ch[fut]
+                        for fut in as_completed(fut_to_meta):
+                            ch_item, tier_label = fut_to_meta[fut]
                             _, ok, reason, _, _, digest = fut.result()
                             if ok:
                                 solved_count += 1
-                            elif reason not in _NON_RETRYABLE_REASONS and digest:
-                                failed_retryable.append((ch_item, digest))
-                return failed_retryable
+                            elif tier_label == "T3" and reason not in _NON_RETRYABLE_REASONS and digest:
+                                failed_t3.append((ch_item, tier_label, digest))
+                return failed_t3
 
             if args.no_sort or args.challenge or len(pending) <= 1:
-                run_batch([(c, "") for c in pending], workers, "ALL", pass_num=1)
+                run_pipeline([(c, "ALL", "") for c in pending], workers, pass_num=1)
             else:
                 tiers = classify_challenges_into_tiers(pending)
                 print(
-                    f"[三级分类调度] T1(快速扫荡)={len(tiers['T1'])}题@{workers}路 | "
-                    f"T2(标准攻坚)={len(tiers['T2'])}题@{workers}路 | "
-                    f"T3(高分精攻)={len(tiers['T3'])}题@{t3_workers}路 | "
-                    f"T3二刷(Best-of-2)={'开' if enable_t3_retry else '关'}"
+                    f"[三级流水线调度] 无屏障 {workers}路连续并发 | "
+                    f"T1(快速)={len(tiers['T1'])}题 -> T2(标准)={len(tiers['T2'])}题 -> T3(高分)={len(tiers['T3'])}题 | "
+                    f"自适应总时长={args.run_budget_secs}s | 跨题记忆库=开 | T3二刷={'开' if enable_t3_retry else '关'}"
                 )
-                run_batch([(c, "") for c in tiers["T1"]], workers, "T1", pass_num=1)
-                run_batch([(c, "") for c in tiers["T2"]], workers, "T2", pass_num=1)
-                t3_failed = run_batch([(c, "") for c in tiers["T3"]], t3_workers, "T3", pass_num=1)
+                ordered_pass1 = (
+                    [(c, "T1", "") for c in tiers["T1"]]
+                    + [(c, "T2", "") for c in tiers["T2"]]
+                    + [(c, "T3", "") for c in tiers["T3"]]
+                )
+                t3_failed = run_pipeline(ordered_pass1, workers, pass_num=1)
 
-                if enable_t3_retry and t3_failed and (args.total_budget - budget_state["spent"]) > 0.10:
+                rem_time = args.run_budget_secs - (time.time() - budget_state["run_start"])
+                if (
+                    enable_t3_retry
+                    and t3_failed
+                    and (args.total_budget - budget_state["spent"]) > 0.10
+                    and rem_time > 180
+                ):
                     t3_failed.sort(key=lambda item: -(getattr(item[0], "total_score", 0) or 0))
+                    with budget_lock:
+                        budget_state["remaining_tasks"] = len(t3_failed)
                     print(
                         f"\n[T3 二刷冲刺] 启动 {len(t3_failed)} 道未解高分 T3 题目换思路重试 "
-                        f"(Best-of-2, {t3_workers}路并发, 剩余预算 ${args.total_budget - budget_state['spent']:.2f})..."
+                        f"(Best-of-2, {t3_workers}路并发, 剩余时间={int(rem_time)}s, "
+                        f"剩余预算=${args.total_budget - budget_state['spent']:.2f})..."
                     )
-                    run_batch(t3_failed, t3_workers, "T3", pass_num=2)
+                    run_pipeline(t3_failed, t3_workers, pass_num=2)
 
             print(
                 f"\n=== 本轮评测结束：完成 {solved_count}/{len(pending)} 题 | "
