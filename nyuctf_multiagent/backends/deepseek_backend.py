@@ -118,7 +118,11 @@ class DeepSeekBackend(OpenAIBackend):
             base_url=base_url,
             timeout=float(os.getenv("DEEPSEEK_API_TIMEOUT", "180")),
         )
-        self.tool_schemas = [self.get_tool_schema(tool) for tool in tools.values()]
+        # Deterministic tool schema ordering guarantees byte-identical prefix for KV Cache hits
+        self.tool_schemas = [
+            self.get_tool_schema(tool)
+            for tool in sorted(tools.values(), key=lambda t: t.NAME)
+        ]
         self._reasoning_cache = {}
         self._escalated = False
 
@@ -165,11 +169,20 @@ class DeepSeekBackend(OpenAIBackend):
         return self.client.chat.completions.create(**kwargs)
 
     def calculate_cost(self, response):
-        if not getattr(response, "usage", None):
+        usage = getattr(response, "usage", None)
+        if not usage:
             return 0.0
-        prompt_tokens = getattr(response.usage, "prompt_tokens", 0) or 0
-        completion_tokens = getattr(response.usage, "completion_tokens", 0) or 0
-        return self.in_price * prompt_tokens + self.out_price * completion_tokens
+        prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+        completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+        # Account for DeepSeek prefix cache hit discount (~10% of uncached input price)
+        cache_hit = getattr(usage, "prompt_cache_hit_tokens", None)
+        if cache_hit is None:
+            details = getattr(usage, "prompt_tokens_details", None)
+            cache_hit = getattr(details, "cached_tokens", 0) if details else 0
+        cache_hit = min(int(cache_hit or 0), prompt_tokens)
+        cache_miss = max(0, prompt_tokens - cache_hit)
+        input_cost = self.in_price * cache_miss + (self.in_price * 0.1) * cache_hit
+        return input_cost + self.out_price * completion_tokens
 
     def send(self, messages):
         is_reasoning = self.MODELS[self.model].get("reasoning", False)

@@ -171,6 +171,11 @@ class TSecSubmitFlagTool(Tool):
 class TSecAutoFlagRunCommandTool(RunCommandTool):
     """RunCommandTool wrapper with auto-flag submission, loop detection + Reflexion, and adaptive escalation."""
 
+    _FAKE_FLAG_RE = re.compile(
+        r"\{(?:example|test|fake|dummy|placeholder|your[_-]?flag|flag[_-]?here|xxx+|\.\.\.|12345+|sample|demo)\}",
+        re.IGNORECASE,
+    )
+
     def __init__(
         self,
         environment,
@@ -198,7 +203,11 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
             candidates = []
             for match in self.flag_regex.findall(stdout):
                 cand = match.strip()
-                if cand and cand not in self._tried_flags and cand != "flag{...}":
+                if (
+                    cand
+                    and cand not in self._tried_flags
+                    and not self._FAKE_FLAG_RE.search(cand)
+                ):
                     self._tried_flags.add(cand)
                     candidates.append(cand)
 
@@ -421,7 +430,7 @@ def main():
     # Algorithmic & Scheduling options
     parser.add_argument("--concurrency", type=int, default=3, help="Concurrent active challenges (1-3, default: 3)")
     parser.add_argument("--no-sort", action="store_true", help="Keep platform order instead of easy-first priority sorting")
-    parser.add_argument("--context-window", type=int, default=8, help="Planner sliding window of full observations (default: 8, 0=unlimited)")
+    parser.add_argument("--context-window", type=int, default=0, help="Planner sliding window of full observations (default: 0=append-only for max KV Cache hit)")
     parser.add_argument("--escalate-model", default="none", help="Model to escalate to when stuck ('none' to disable, default: none)")
     parser.add_argument("--escalate-round", type=int, default=18, help="Step threshold for automatic model escalation (default: 18)")
 
@@ -430,10 +439,10 @@ def main():
     parser.add_argument("--planner-model", default=None, help="Override planner model (e.g., deepseek-flash or deepseek-v4-pro)")
     parser.add_argument("--executor-model", default=None, help="Override executor model")
     parser.add_argument("--autoprompter-model", default=None, help="Override autoprompter model")
-    parser.add_argument("--max-cost", type=float, default=0.3, help="Max USD cost per challenge (default: $0.30)")
+    parser.add_argument("--max-cost", type=float, default=0.45, help="Max USD cost per challenge (default: $0.45)")
     parser.add_argument("--total-budget", type=float, default=3.0, help="Total USD budget across all challenges in this run (default: $3.00)")
-    parser.add_argument("--task-timeout", type=int, default=420, help="Max seconds per challenge before circuit break (default: 420s)")
-    parser.add_argument("--planner-rounds", type=int, default=35, help="Max Planner rounds per challenge (default: 35)")
+    parser.add_argument("--task-timeout", type=int, default=600, help="Max seconds per challenge before circuit break (default: 600s)")
+    parser.add_argument("--planner-rounds", type=int, default=45, help="Max Planner rounds per challenge (default: 45)")
     parser.add_argument("--executor-rounds", type=int, default=25, help="Max Executor rounds per sub-task (default: 25)")
     parser.add_argument("--enable-autoprompt", action="store_true", help="Enable autoprompt generation")
 

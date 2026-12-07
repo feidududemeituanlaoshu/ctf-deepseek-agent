@@ -44,9 +44,7 @@ RUN sed -i 's/\r$//' /app/naiwa/entrypoint_hosted.sh && \
     chown -R naiwa:naiwa /app/naiwa /tmp/naiwa_work
 
 USER naiwa
-ARG DEEPSEEK_API_KEY=""
 ENV NAIWA_HOSTED_GW=1 \
-    DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY} \
     DEEPSEEK_BASE_URL=http://api.deepseek.com.tsecbench.gw/v1 \
     DEEPSEEK_CHAT_MODEL=deepseek-flash \
     DEEPSEEK_REASONER_MODEL=deepseek-flash

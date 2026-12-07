@@ -17,7 +17,6 @@ planner:
     - search_knowledge
     - save_note
     - submit_flag
-    - giveup
     - delegate
 executor:
   max_rounds: 100
