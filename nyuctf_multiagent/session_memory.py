@@ -54,12 +54,48 @@ class MemoryEntry:
 
 
 class SessionMemory:
-    """In-run episodic memory storing sanitized win patterns and dead-end lessons."""
+    """In-run + pre-seeded episodic memory storing sanitized win patterns and dead-end lessons."""
 
-    def __init__(self, max_entries: int = 80):
+    def __init__(self, max_entries: int = 120, load_seed: bool = True, seed_path: Path | None = None):
         self._lock = threading.Lock()
         self._entries: list[MemoryEntry] = []
         self._max_entries = max_entries
+        if load_seed:
+            path = seed_path or (Path(__file__).resolve().parents[1] / "knowledge" / "seed_memory.json")
+            self.load(path)
+
+    def load(self, path: Path) -> int:
+        """Load pre-distilled sanitized seed memories if available."""
+        if not path or not path.exists():
+            return 0
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return 0
+        if not isinstance(raw, list):
+            return 0
+        loaded = 0
+        with self._lock:
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    self._entries.append(
+                        MemoryEntry(
+                            unique_code=str(item.get("unique_code", "seed")),
+                            solved=bool(item.get("solved", False)),
+                            exit_reason=str(item.get("exit_reason", "unknown")),
+                            tags=list(item.get("tags") or [])[:12],
+                            notes=list(item.get("notes") or [])[:4],
+                            key_actions=list(item.get("key_actions") or [])[:4],
+                        )
+                    )
+                    loaded += 1
+                except Exception:
+                    continue
+            if len(self._entries) > self._max_entries:
+                self._entries = self._entries[-self._max_entries :]
+        return loaded
 
     def record_outcome(
         self,
@@ -129,10 +165,12 @@ class SessionMemory:
                 continue
             overlap = len(q_tags & set(entry.tags))
             if overlap >= min_overlap:
+                # Slightly prefer live in-run memories over pre-seeded entries on ties
+                rank_score = overlap + (0 if entry.unique_code.startswith("seed_") else 1)
                 if entry.solved:
-                    wins.append((overlap, entry))
+                    wins.append((rank_score, entry))
                 else:
-                    lessons.append((overlap, entry))
+                    lessons.append((rank_score, entry))
 
         wins.sort(key=lambda x: x[0], reverse=True)
         lessons.sort(key=lambda x: x[0], reverse=True)
