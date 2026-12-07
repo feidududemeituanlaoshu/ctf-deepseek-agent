@@ -299,11 +299,13 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
     def call(self, command=None, timeout=45.0):
         result = super().call(command=command, timeout=timeout)
         stdout = result.get("stdout") or ""
+        stderr = result.get("stderr") or ""
+        combined_output = f"{stdout}\n{stderr}" if stderr else stdout
 
-        # 1) Auto-detect and immediately submit any newly seen flag candidate
-        if stdout and not self.environment.solved:
+        # 1) Auto-detect and immediately submit any newly seen flag candidate (stdout + stderr)
+        if combined_output and not self.environment.solved:
             candidates = []
-            for match in self.flag_regex.findall(stdout):
+            for match in self.flag_regex.findall(combined_output):
                 cand = match.strip()
                 if (
                     cand
@@ -498,7 +500,10 @@ def solve_one_challenge(
         )
 
         # Install auto-flag + loop detector + info-gain plateau + dynamic horizon wrapper on run_command
-        flag_pattern = os.getenv("FLAG_REGEX", r"flag\{[^\r\n\}]{4,120}\}|ctf\{[^\r\n\}]{4,120}\}")
+        flag_pattern = os.getenv(
+            "FLAG_REGEX",
+            r"(?:[a-z0-9_-]{0,12})?(?:flag|ctf)\{[^\r\n\s\}]{4,120}\}",
+        )
         run_cmd_tool = TSecAutoFlagRunCommandTool(
             environment,
             submit_tool,

@@ -7,13 +7,11 @@ planner:
   model: deepseek-flash
   temperature: 1.0
   top_p: 1.0
-  max_tokens: 4096
+  max_tokens: 8192
   prompt: prompts/base_planner_prompt.yaml
   toolset:
     - run_command
     - create_file
-    - decompile
-    - disassemble
     - search_knowledge
     - save_note
     - submit_flag
@@ -23,14 +21,12 @@ executor:
   model: deepseek-flash
   temperature: 1.0
   top_p: 1.0
-  max_tokens: 4096
+  max_tokens: 8192
   len_observations: 5
   prompt: prompts/base_executor_prompt.yaml
   toolset:
     - run_command
     - finish_task
-    - disassemble
-    - decompile
     - create_file
 autoprompter:
   max_rounds: 5
@@ -41,6 +37,3 @@ autoprompter:
   toolset:
     - run_command
     - generate_prompt
-
-
-
