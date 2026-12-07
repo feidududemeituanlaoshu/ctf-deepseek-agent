@@ -37,7 +37,7 @@ class LoopDetector:
 
     def __init__(
         self,
-        similarity_threshold: float = 0.72,
+        similarity_threshold: float = 0.82,
         streak_limit: int = 3,
         milestones: tuple[int, ...] = (14, 25),
     ):
@@ -69,16 +69,21 @@ class LoopDetector:
         if self.history:
             prev = self.history[-1]
             recent_cmds = [r.norm_cmd for r in self.history[-4:]]
-            if any(
-                norm == old or difflib.SequenceMatcher(None, norm, old).ratio() >= self.similarity_threshold
+            exact_dup = norm in recent_cmds
+            near_dup = any(
+                difflib.SequenceMatcher(None, norm, old).ratio() >= self.similarity_threshold
                 for old in recent_cmds
-            ):
+            )
+            same_output = (out_sig == prev.out_sig)
+            if exact_dup:
+                stalled = True
+            elif near_dup and (same_output or rc not in (0, None)):
                 stalled = True
             elif timed_out and prev.timed_out:
                 stalled = True
-            elif rc not in (0, None) and prev.returncode not in (0, None) and out_sig == prev.out_sig:
+            elif rc not in (0, None) and prev.returncode not in (0, None) and same_output:
                 stalled = True
-            elif out_sig == prev.out_sig and len(out_sig) < 40:
+            elif same_output and len(out_sig) < 40:
                 stalled = True
 
         self.history.append(_TurnRecord(tool_name, norm, rc, timed_out, out_sig))
