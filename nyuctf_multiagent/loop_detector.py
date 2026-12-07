@@ -1,4 +1,4 @@
-"""Lightweight loop detector and Reflexion hint generator for CTF agents."""
+"""Lightweight loop detector and milestone review generator for multi-turn agents."""
 
 from __future__ import annotations
 
@@ -11,8 +11,15 @@ REFLEXION_MESSAGE = (
     "[REFLEXION CHECK] You appear to be repeating similar commands or making no new progress "
     "over the last few turns. Before running another command:\n"
     "1. Summarize the verified objective facts discovered so far.\n"
-    "2. Explicitly list the hypotheses/approaches that have already failed so you do NOT repeat them.\n"
-    "3. Pivot to a genuinely different angle, endpoint, file, or verification method."
+    "2. Explicitly list approaches that have already failed so you do NOT repeat them.\n"
+    "3. Pivot to a genuinely different angle, file, endpoint, or verification method."
+)
+
+MILESTONE_TEMPLATE = (
+    "[MILESTONE REVIEW - Step {step}] Pause briefly to audit your progress:\n"
+    "1. List all confirmed credentials, files, software versions, or access already obtained.\n"
+    "2. Drop low-yield brute-force or repetitive probes.\n"
+    "3. Focus strictly on the shortest direct path from your current state to the goal."
 )
 
 
@@ -26,11 +33,17 @@ class _TurnRecord:
 
 
 class LoopDetector:
-    """Detects repeated/near-duplicate commands and stalled output streaks."""
+    """Detects repeated/near-duplicate commands, stalled streaks, and step milestones."""
 
-    def __init__(self, similarity_threshold: float = 0.85, streak_limit: int = 3):
+    def __init__(
+        self,
+        similarity_threshold: float = 0.72,
+        streak_limit: int = 3,
+        milestones: tuple[int, ...] = (14, 25),
+    ):
         self.similarity_threshold = similarity_threshold
         self.streak_limit = streak_limit
+        self.milestones = set(milestones)
         self.history: list[_TurnRecord] = []
         self.stall_streak: int = 0
         self.reflexion_count: int = 0
@@ -38,7 +51,6 @@ class LoopDetector:
     @staticmethod
     def _normalize(cmd: str) -> str:
         s = re.sub(r"\s+", " ", (cmd or "").strip())
-        # Collapse variable numeric suffixes/ports slightly to spot repeated probing loops
         return s[:400]
 
     @staticmethod
@@ -47,7 +59,7 @@ class LoopDetector:
         return re.sub(r"\s+", " ", combined)
 
     def record(self, tool_name: str, command: str, result: dict) -> str | None:
-        """Record a tool execution and return a Reflexion hint string if a loop is detected."""
+        """Record a tool execution and return a Reflexion or Milestone review hint when triggered."""
         norm = self._normalize(command)
         rc = result.get("returncode")
         timed_out = bool(result.get("timed_out"))
@@ -56,14 +68,12 @@ class LoopDetector:
         stalled = False
         if self.history:
             prev = self.history[-1]
-            # 1) Exact or near-duplicate command compared to any of the last 3 turns
-            recent_cmds = [r.norm_cmd for r in self.history[-3:]]
+            recent_cmds = [r.norm_cmd for r in self.history[-4:]]
             if any(
                 norm == old or difflib.SequenceMatcher(None, norm, old).ratio() >= self.similarity_threshold
                 for old in recent_cmds
             ):
                 stalled = True
-            # 2) Repeated timeouts or repeated non-zero errors with identical output
             elif timed_out and prev.timed_out:
                 stalled = True
             elif rc not in (0, None) and prev.returncode not in (0, None) and out_sig == prev.out_sig:
@@ -72,6 +82,7 @@ class LoopDetector:
                 stalled = True
 
         self.history.append(_TurnRecord(tool_name, norm, rc, timed_out, out_sig))
+        step_num = len(self.history)
 
         if stalled:
             self.stall_streak += 1
@@ -82,6 +93,10 @@ class LoopDetector:
             self.reflexion_count += 1
             self.stall_streak = 0
             return REFLEXION_MESSAGE
+
+        if step_num in self.milestones:
+            return MILESTONE_TEMPLATE.format(step=step_num)
+
         return None
 
     @property
