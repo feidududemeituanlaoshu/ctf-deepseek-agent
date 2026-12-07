@@ -75,15 +75,29 @@ class DeepSeekBackend(OpenAIBackend):
     def __init__(self, role, model, tools, api_key, config):
         Backend.__init__(self, role, model, tools, config)
         default_id = model[len(self.PREFIX):] if model.startswith(self.PREFIX) else model
-        # Allow competition-site override if an internal vLLM server exposes a custom model name
+        # Allow competition/hosted gateway override via DEEPSEEK_* or standard OPENAI_* env vars
         env_override_key = (
             "DEEPSEEK_REASONER_MODEL"
             if self.MODELS[model].get("reasoning")
             else "DEEPSEEK_CHAT_MODEL"
         )
-        self.api_model = os.getenv(env_override_key) or default_id
-        base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").strip()
-        resolved_key = api_key or os.getenv("DEEPSEEK_API_KEY", "EMPTY")
+        self.api_model = (
+            os.getenv(env_override_key)
+            or os.getenv("OPENAI_MODEL")
+            or os.getenv("MODEL_NAME")
+            or default_id
+        )
+        base_url = (
+            os.getenv("DEEPSEEK_BASE_URL")
+            or os.getenv("OPENAI_BASE_URL")
+            or "https://api.deepseek.com/v1"
+        ).strip()
+        resolved_key = (
+            api_key
+            or os.getenv("DEEPSEEK_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+            or "EMPTY"
+        )
 
         self.client = OpenAI(
             api_key=resolved_key,

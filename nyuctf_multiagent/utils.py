@@ -26,7 +26,6 @@ class APIKeys(dict):
         "OPENAI": "OPENAI_API_KEY",
         "OPENROUTER": "OPENROUTER_API_KEY",
         "ANTHROPIC": "ANTHROPIC_API_KEY",
-        "GEMINI": "GEMINI_API_KEY",
         "TOGETHER": "TOGETHER_API_KEY",
     }
 

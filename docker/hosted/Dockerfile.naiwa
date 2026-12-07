@@ -1,0 +1,46 @@
+FROM python:3.11-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONUTF8=1 \
+    PYTHONPATH=/app/naiwa \
+    NAIWA_LOCAL_SANDBOX=1 \
+    PIP_NO_CACHE_DIR=1
+
+# Core CLI & multi-category security evaluation utilities (slim, < 3GB hosted image budget)
+RUN apt-get update -o Acquire::Retries=5 && \
+    apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+    bash ca-certificates curl wget netcat-openbsd iputils-ping dnsutils \
+    jq vim unzip zip p7zip-full file bc git openssh-client \
+    gcc libc6-dev binutils gdb upx-ucl \
+    libgmp-dev libmpfr-dev libmpc-dev libssl-dev libffi-dev \
+    binwalk exiftool foremost steghide fcrackzip sqlmap \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app/naiwa
+
+# Install Python dependencies first for optimal Docker layer caching
+COPY pyproject.toml requirements.txt ./
+RUN pip install --retries 5 --upgrade pip && \
+    pip install --retries 5 \
+    openai python-dotenv rich pyyaml docker tabulate backoff pyte tiktoken nyuctf tsec-benchmark \
+    pwntools gmpy2 pycryptodome sympy z3-solver \
+    requests beautifulsoup4 flask-unsign pyjwt scapy pillow ropper && \
+    pip uninstall -y pathlib || true
+
+# Copy naiwa agent codebase and compact 0.48MB offline knowledge base
+COPY nyuctf_multiagent ./nyuctf_multiagent
+COPY nyuctf_baseline ./nyuctf_baseline
+COPY configs ./configs
+COPY knowledge ./knowledge
+COPY run_tsecbench.py run_dcipher.py run_single_executor.py check_env.py summarize_results.py LICENSE README.md ./
+COPY docker/hosted/entrypoint_hosted.sh /app/naiwa/entrypoint_hosted.sh
+
+RUN sed -i 's/\r$//' /app/naiwa/entrypoint_hosted.sh && \
+    chmod +x /app/naiwa/entrypoint_hosted.sh && \
+    useradd -m -s /bin/bash naiwa && \
+    mkdir -p /app/naiwa/logs_tsecbench /tmp/naiwa_work && \
+    chown -R naiwa:naiwa /app/naiwa /tmp/naiwa_work
+
+USER naiwa
+ENTRYPOINT ["/app/naiwa/entrypoint_hosted.sh"]

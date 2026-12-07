@@ -217,9 +217,13 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         if self.environment.solved:
             return result
 
-        # 2) Loop detection + Reflexion hint injection
+        # 2) Loop detection + Milestone review hint injection (with persisted notepad attached)
         reflexion = self.loop_detector.record("run_command", command or "", result)
         if reflexion:
+            notes = getattr(self.environment, "notes", [])
+            if notes:
+                notes_block = "\n".join(f"- {n}" for n in notes)
+                reflexion = f"{reflexion}\n\n[PERSISTENT NOTES]\n{notes_block}"
             result["reflexion_hint"] = reflexion
 
         # 3) Adaptive model escalation when stuck past escalate_round or repeated loops
@@ -277,7 +281,12 @@ def solve_one_challenge(
 
     try:
         challenge = TSecBenchChallenge(ch, started)
-        environment = CTFEnvironment(challenge, args.container_image, args.container_network)
+        environment = CTFEnvironment(
+            challenge,
+            args.container_image,
+            args.container_network,
+            local_sandbox=args.local_sandbox,
+        )
         submit_tool = TSecSubmitFlagTool(environment, client, ch.unique_code)
         environment.tools["submit_flag"] = submit_tool
 
@@ -412,6 +421,12 @@ def main():
 
     parser.add_argument("--container-image", default="ctfenv:multiagent", help="Local sandbox Docker image")
     parser.add_argument("--container-network", default="ctfnet", help="Local Docker network")
+    parser.add_argument(
+        "--local-sandbox",
+        action="store_true",
+        default=(os.getenv("NAIWA_LOCAL_SANDBOX", "").strip() == "1"),
+        help="Run commands directly in local container workdir without nested Docker (auto-enabled in hosted image)",
+    )
     parser.add_argument("--logdir", default="logs_tsecbench", help="Output directory for JSON trajectories")
     parser.add_argument("--keys", default="keys.cfg", help="Optional keys.cfg (falls back to .env)")
     parser.add_argument("-d", "--debug", action="store_true", help="Enable debug output")

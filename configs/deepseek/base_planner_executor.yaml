@@ -15,6 +15,7 @@ planner:
     - decompile
     - disassemble
     - search_knowledge
+    - save_note
     - submit_flag
     - giveup
     - delegate

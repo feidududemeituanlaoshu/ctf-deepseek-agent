@@ -38,12 +38,6 @@ class OpenRouterBackend(OpenAIBackend):
             "cost_per_output_token": 3.75e-06,
             "disable_thinking": True,
         },
-        "openrouter/google/gemini-3.1-pro-preview": {
-            "max_context": 1048576,
-            "cost_per_input_token": 2e-06,
-            "cost_per_output_token": 12e-06,
-            "disable_thinking": False,
-        },
     }
 
     def __init__(self, role, model, tools, api_key, config):

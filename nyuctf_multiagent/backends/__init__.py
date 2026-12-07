@@ -17,10 +17,4 @@ try:
 except ImportError:
     pass
 
-try:
-    from .gemini_backend import GeminiBackend
-    BACKENDS.append(GeminiBackend)
-except ImportError:
-    pass
-
 MODELS = {m: b for b in BACKENDS for m in b.MODELS}

@@ -40,11 +40,19 @@ class RunCommandTool(Tool):
             return {"error": "No command provided"}
 
         effective_timeout = min(max(float(timeout or 45.0), 1.0), 60.0)
-        p = subprocess.Popen(
-            ['docker', 'exec', self.environment.container, 'bash', '-c', command],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE
-        )
+        if getattr(self.environment, "local_sandbox", False):
+            p = subprocess.Popen(
+                ['bash', '-c', command],
+                cwd=str(self.environment.workdir) if self.environment.workdir else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        else:
+            p = subprocess.Popen(
+                ['docker', 'exec', self.environment.container, 'bash', '-c', command],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
         try:
             stdout, stderr = p.communicate(timeout=effective_timeout)
             out = self._truncate(self._clean(stdout))

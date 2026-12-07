@@ -6,9 +6,11 @@ from .run_command import RunCommandTool
 from .editing import CreateFileTool
 from .reversing import DisassembleTool, DecompileTool
 from .knowledge import SearchKnowledgeTool
+from .notes import SaveNoteTool
 
 ALLTOOLS = {RunCommandTool, SubmitFlagTool, GiveupTool, CreateFileTool, GenAutoPromptTool,
-            DelegateTool, FinishTaskTool, DisassembleTool, DecompileTool, SearchKnowledgeTool}
+            DelegateTool, FinishTaskTool, DisassembleTool, DecompileTool, SearchKnowledgeTool,
+            SaveNoteTool}
 # Not needed, defined in config
 # TOOLSETS = {
 #     "default": {RunCommandTool, CreateFileTool, SubmitFlagTool, GiveupTool},
