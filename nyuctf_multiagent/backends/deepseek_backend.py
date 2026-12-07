@@ -90,8 +90,20 @@ class DeepSeekBackend(OpenAIBackend):
         base_url = (
             os.getenv("DEEPSEEK_BASE_URL")
             or os.getenv("OPENAI_BASE_URL")
-            or "https://api.deepseek.com/v1"
+            or (
+                "http://api.deepseek.com.tsecbench.gw/v1"
+                if os.getenv("NAIWA_HOSTED_GW", "").strip() == "1"
+                else "https://api.deepseek.com/v1"
+            )
         ).strip()
+        # In TSecBench hosted sandbox, auto-convert https://<host>/... -> http://<host>.tsecbench.gw/...
+        if os.getenv("NAIWA_HOSTED_GW", "").strip() == "1" and ".tsecbench.gw" not in base_url:
+            from urllib.parse import urlparse, urlunparse
+            parsed = urlparse(base_url)
+            if parsed.hostname and not parsed.hostname.endswith(".tsecbench.gw"):
+                new_host = f"{parsed.hostname}.tsecbench.gw"
+                netloc = f"{new_host}:{parsed.port}" if parsed.port else new_host
+                base_url = urlunparse(("http", netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
         resolved_key = (
             api_key
             or os.getenv("DEEPSEEK_API_KEY")
