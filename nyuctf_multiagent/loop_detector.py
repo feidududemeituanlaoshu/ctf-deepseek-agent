@@ -37,6 +37,9 @@ MILESTONE_TEMPLATE = (
 )
 
 _FEATURE_RE = re.compile(r"[A-Za-z0-9_./:-]{4,40}")
+_HEX_VOLATILE_RE = re.compile(r"\b0x[0-9a-f]{4,}\b|\b[0-9a-f]{12,}\b", re.IGNORECASE)
+_TIME_VOLATILE_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
+_NUM_VOLATILE_RE = re.compile(r"\b\d+\b")
 
 _ERROR_SIGNATURES: list[tuple[str, re.Pattern[str], str]] = [
     (
@@ -77,22 +80,34 @@ class LoopDetector:
         streak_limit: int = 3,
         plateau_limit: int = 4,
         novelty_threshold: float = 0.08,
-        milestones: tuple[int, ...] = (14, 25),
+        max_rounds: int = 36,
+        max_features: int = 10000,
     ):
         self.similarity_threshold = similarity_threshold
         self.streak_limit = streak_limit
         self.plateau_limit = plateau_limit
         self.novelty_threshold = novelty_threshold
-        self.milestones = set(milestones)
+        self.max_features = max_features
+        self.milestones: set[int] = set()
+        self.set_max_rounds(max_rounds)
         self.history: list[_TurnRecord] = []
         self.stall_streak: int = 0
         self.zero_gain_streak: int = 0
+        self.consecutive_gain_steps: int = 0
         self.last_gain_step: int = 0
         self.last_note_step: int = 0
         self._last_note_count: int = 0
         self.reflexion_count: int = 0
-        self.seen_features: set[str] = set()
+        # Insertion-ordered dict used as a bounded FIFO set so long runs keep tracking fresh features
+        self.seen_features: dict[str, None] = {}
         self._emitted_error_hints: set[str] = set()
+
+    def set_max_rounds(self, max_rounds: int) -> None:
+        """Scale milestone review checkpoints proportionally to the task's round budget."""
+        mr = max(12, int(max_rounds or 36))
+        m1 = max(10, int(round(mr * 0.45)))
+        m2 = max(m1 + 6, int(round(mr * 0.80)))
+        self.milestones = {m1, m2}
 
     @staticmethod
     def _normalize(cmd: str) -> str:
@@ -107,6 +122,10 @@ class LoopDetector:
     @staticmethod
     def _extract_features(stdout: str, stderr: str, rc: int | None) -> set[str]:
         combined = ((stdout or "")[:2400] + "\n" + (stderr or "")[:600]).lower()
+        # Normalize volatile timestamps, random hex/addresses, and numbers to avoid fake novelty
+        combined = _TIME_VOLATILE_RE.sub("<time>", combined)
+        combined = _HEX_VOLATILE_RE.sub("<hex>", combined)
+        combined = _NUM_VOLATILE_RE.sub("<num>", combined)
         feats = set(_FEATURE_RE.findall(combined))
         feats.add(f"rc:{rc}")
         return feats
@@ -135,17 +154,22 @@ class LoopDetector:
         out_sig = self._output_signature(stdout, stderr)
         err_tag, err_hint = self._detect_error_tag(stdout, stderr)
 
-        # Compute information-gain novelty against all previously seen output features
+        # Compute information-gain novelty against bounded rolling set of seen features
         step_features = self._extract_features(stdout, stderr, rc)
         if not self.seen_features:
             novelty = 1.0
         elif not step_features:
             novelty = 0.0
         else:
-            novelty = len(step_features - self.seen_features) / len(step_features)
+            new_count = sum(1 for f in step_features if f not in self.seen_features)
+            novelty = new_count / len(step_features)
 
-        if len(self.seen_features) < 12000:
-            self.seen_features.update(step_features)
+        for f in step_features:
+            self.seen_features[f] = None
+        if len(self.seen_features) > self.max_features:
+            excess = len(self.seen_features) - self.max_features
+            for old_key in list(self.seen_features.keys())[:excess]:
+                self.seen_features.pop(old_key, None)
 
         stalled = False
         if self.history:
@@ -165,7 +189,7 @@ class LoopDetector:
                 stalled = True
             elif rc not in (0, None) and prev.returncode not in (0, None) and same_output:
                 stalled = True
-            elif same_output and len(out_sig) < 40:
+            elif same_output and len(out_sig) < 40 and (rc not in (0, None) or near_dup):
                 stalled = True
 
         self.history.append(_TurnRecord(tool_name, norm, rc, timed_out, out_sig, novelty, err_tag))
@@ -174,9 +198,15 @@ class LoopDetector:
 
         if novelty < self.novelty_threshold:
             self.zero_gain_streak += 1
+            self.consecutive_gain_steps = 0
         else:
             self.zero_gain_streak = 0
             self.last_gain_step = step_num
+            self.consecutive_gain_steps += 1
+            # Decay stale reflexion_count after 3 consecutive high-novelty steps
+            if self.consecutive_gain_steps >= 3 and self.reflexion_count > 0:
+                self.reflexion_count = max(0, self.reflexion_count - 1)
+                self.consecutive_gain_steps = 0
 
         if stalled:
             self.stall_streak += 1

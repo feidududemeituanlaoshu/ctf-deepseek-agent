@@ -146,7 +146,8 @@ class DeepSeekBackend(OpenAIBackend):
     @backoff.on_exception(
         backoff.expo,
         (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError),
-        max_tries=5,
+        max_tries=3,
+        max_time=30,
     )
     def _call_model(self, messages):
         cfg = self.MODELS[self.model]
@@ -186,6 +187,7 @@ class DeepSeekBackend(OpenAIBackend):
 
     def send(self, messages):
         is_reasoning = self.MODELS[self.model].get("reasoning", False)
+        send_reasoning = is_reasoning and (os.getenv("NAIWA_SEND_REASONING", "1").strip() != "0")
         formatted_messages = []
         for m in messages:
             if m.role == MessageRole.OBSERVATION:
@@ -200,7 +202,7 @@ class DeepSeekBackend(OpenAIBackend):
                     "content": m.content if m.content is not None else "",
                 }
                 if m.tool_data is not None:
-                    if is_reasoning or m.tool_data.id in self._reasoning_cache:
+                    if send_reasoning or m.tool_data.id in self._reasoning_cache:
                         msg["reasoning_content"] = self._reasoning_cache.get(m.tool_data.id, "")
                     msg["tool_calls"] = [
                         {
@@ -212,7 +214,7 @@ class DeepSeekBackend(OpenAIBackend):
                             },
                         }
                     ]
-                elif is_reasoning:
+                elif send_reasoning:
                     msg["reasoning_content"] = ""
             else:
                 msg = {"role": m.role.value, "content": m.content or ""}
@@ -229,9 +231,18 @@ class DeepSeekBackend(OpenAIBackend):
 
         reasoning_text = getattr(choice_msg, "reasoning_content", None) or ""
         if choice_msg.tool_calls and len(choice_msg.tool_calls) > 0:
+            if len(choice_msg.tool_calls) > 1:
+                from ..logging import logger as _logger
+                _logger.debug_message(
+                    f"Model returned {len(choice_msg.tool_calls)} parallel tool_calls; executing first call only."
+                )
             oai_call = choice_msg.tool_calls[0]
             if reasoning_text:
                 self._reasoning_cache[oai_call.id] = reasoning_text
+                # Cap cache size to prevent unbounded memory growth on long runs
+                if len(self._reasoning_cache) > 128:
+                    oldest_key = next(iter(self._reasoning_cache))
+                    self._reasoning_cache.pop(oldest_key, None)
             tool_call = ToolCall(
                 name=oai_call.function.name,
                 id=oai_call.id,

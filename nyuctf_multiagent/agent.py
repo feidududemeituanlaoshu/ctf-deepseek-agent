@@ -33,17 +33,17 @@ class BaseAgent:
         )
         return any(m in low for m in fatal_markers)
 
-    def _send_with_retry(self, max_retries: int = 2):
-        """Send conversation to backend with short backoff retries on transient API errors."""
+    def _send_with_retry(self, max_retries: int = 1):
+        """Unified single-fallback retry wrapper (backend already handles transient network backoff)."""
         response = self.backend.send(self.conversation.messages)
         attempt = 0
         while response.error is not None and attempt < max_retries:
             if self._is_fatal_api_error(str(response.error)):
                 break
             attempt += 1
-            delay = 3.0 * attempt
+            delay = 2.0
             logger.print(
-                f"[yellow]Transient API error (attempt {attempt}/{max_retries}), retrying in {delay:.0f}s: {response.error}[/yellow]",
+                f"[yellow]Transient API error (fallback retry {attempt}/{max_retries}), retrying in {delay:.0f}s: {response.error}[/yellow]",
                 markup=True,
             )
             time.sleep(delay)
@@ -257,7 +257,7 @@ class AutoPromptAgent(BaseAgent):
         self.enabled = True
 
     def run_one_round(self):
-        response = self._send_with_retry(max_retries=2)
+        response = self._send_with_retry(max_retries=1)
         if response.error is not None:
             raise AgentError(response.error)
             
@@ -325,7 +325,7 @@ class PlannerAgent(BaseAgent):
         self.delegated_task = None
 
     def run_one_round(self):
-        response = self._send_with_retry(max_retries=2)
+        response = self._send_with_retry(max_retries=1)
         if response.error is not None:
             raise AgentError(response.error)
             
@@ -373,7 +373,7 @@ class ExecutorAgent(BaseAgent):
                              len_observations=self.conversation.len_observations)
 
     def run_one_round(self):
-        response = self._send_with_retry(max_retries=2)
+        response = self._send_with_retry(max_retries=1)
         if response.error is not None:
             self.finished = True
             self.error = response.error
@@ -573,8 +573,12 @@ class PlannerExecutorSystem:
         executor = self.executor.new() # Create new executor with empty conversation
         self.all_executors.append(executor)
 
-        # Add executor prompts
+        # Add executor prompts (attach shared persistent notes from Planner if available)
         task_description = task.parsed_arguments["task"]
+        shared_notes = getattr(self.environment, "notes", [])
+        if shared_notes:
+            notes_block = "\n".join(f"- {n}" for n in shared_notes[-8:])
+            task_description = f"{task_description}\n\n[SHARED PERSISTENT NOTES FROM PLANNER]\n{notes_block}"
         executor.add_system_message(executor.prompter.get("system"))
         executor.add_user_message(executor.prompter.get("initial", task_description=task_description))
 

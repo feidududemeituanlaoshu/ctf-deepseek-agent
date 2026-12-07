@@ -107,10 +107,6 @@ class RunCommandTool(Tool):
             out = self._truncate(self._clean(stdout))
             err = self._truncate(self._clean(stderr))
             return {"stdout": out, "stderr": err, "returncode": None, "timed_out": True}
-        except subprocess.CalledProcessError as e:
-            out = self._truncate(self._clean(e.stdout))
-            err = self._truncate(self._clean(e.stderr))
-            return {"stdout": out, "stderr": err, "returncode": e.returncode, "timed_out": False}
 
     def print_tool_call(self, tool_call):
         logger.assistant_action(f"**{self.NAME}**\n```\n{tool_call.parsed_arguments['command']}\n```")

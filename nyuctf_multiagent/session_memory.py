@@ -12,21 +12,44 @@ from pathlib import Path
 _FLAG_RE = re.compile(r"(?:[a-z0-9_-]{0,12})?(?:flag|ctf)\{[^\r\n\s\}]{2,120}\}", re.IGNORECASE)
 _IP_PORT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
 
-# Curated high-signal technical tags for cross-challenge matching (avoid generic English stopwords)
-_TECH_KEYWORDS = {
-    "flask", "jinja", "jinja2", "ssti", "werkzeug", "django", "fastapi", "uvicorn",
-    "express", "node", "nodejs", "nextjs", "react", "vue", "prototype", "graphql",
-    "php", "laravel", "wordpress", "apache", "nginx", "caddy", "tomcat", "spring", "java", "jsp",
-    "golang", "go", "rust", "ruby", "rails", "perl", "cgi",
-    "sql", "sqli", "sqlite", "mysql", "mariadb", "postgres", "postgresql", "mongodb", "redis", "memcached",
-    "jwt", "oauth", "saml", "cookie", "session", "csrf", "cors", "xss", "xxe", "ssrf", "lfi", "rfi", "rce",
-    "upload", "symlink", "traversal", "deserialization", "pickle", "yaml", "phar", "fastjson", "log4j",
-    "ssh", "ftp", "smb", "ldap", "dns", "smtp", "grpc", "websocket", "protobuf", "mqtt", "snmp",
-    "git", "gitea", "gitlab", "jenkins", "docker", "kubernetes", "k8s", "sudo", "suid", "cron", "cap_",
-    "elf", "pwn", "rop", "ret2libc", "heap", "uaf", "bof", "format", "canary", "pie", "gdb", "shellcode",
-    "rsa", "aes", "ecb", "cbc", "gcm", "ecc", "ecdsa", "lcg", "prng", "xor", "hash", "md5", "sha1", "padding",
-    "pcap", "wireshark", "png", "jpg", "zip", "pdf", "tar", "base64", "stego", "exif", "binwalk",
+# Weighted technical domain tags: high-signal vuln/protocol tags (3), frameworks/DBs (2), generic terms (1)
+_GENERIC_TAGS = {
+    "go", "format", "session", "hash", "cookie", "git", "sql", "ssh", "ftp", "dns",
+    "zip", "tar", "pdf", "png", "jpg", "base64", "nginx", "apache", "php", "java",
+    "rust", "ruby", "perl", "cgi", "node", "nodejs", "react", "vue", "xor", "md5", "sha1",
 }
+_FRAMEWORK_TAGS = {
+    "flask", "werkzeug", "django", "fastapi", "uvicorn", "express", "nextjs", "laravel",
+    "wordpress", "caddy", "tomcat", "spring", "jsp", "golang", "rails", "sqlite", "mysql",
+    "mariadb", "postgres", "postgresql", "mongodb", "redis", "memcached", "gitea", "gitlab",
+    "jenkins", "docker", "kubernetes", "k8s", "oauth", "saml", "csrf", "cors", "xss",
+    "smb", "ldap", "smtp", "websocket", "mqtt", "snmp", "pcap", "wireshark", "stego", "exif", "binwalk",
+    "elf", "pwn", "gdb", "rsa", "aes", "ecc", "sudo", "suid", "cron",
+}
+_HIGH_SIGNAL_TAGS = {
+    "jinja", "jinja2", "ssti", "prototype", "graphql", "sqli", "jwt", "xxe", "ssrf",
+    "lfi", "rfi", "rce", "upload", "symlink", "traversal", "deserialization", "pickle",
+    "yaml", "phar", "fastjson", "log4j", "grpc", "protobuf", "cap_", "rop", "ret2libc",
+    "heap", "uaf", "bof", "canary", "pie", "shellcode", "ecb", "cbc", "gcm", "ecdsa",
+    "lcg", "prng", "padding",
+}
+_TECH_KEYWORDS = _GENERIC_TAGS | _FRAMEWORK_TAGS | _HIGH_SIGNAL_TAGS
+
+
+def tag_weight(tag: str) -> int:
+    if tag in _HIGH_SIGNAL_TAGS:
+        return 3
+    if tag in _FRAMEWORK_TAGS:
+        return 2
+    return 1
+
+
+def _is_trivial_cmd(cmd: str) -> bool:
+    low = (cmd or "").strip().lower()
+    return (
+        len(low) < 12
+        or low.startswith(("ls", "pwd", "id", "whoami", "echo ", "cat flag", "cat /flag"))
+    )
 
 
 def _sanitize(text: str, max_len: int = 180) -> str:
@@ -114,19 +137,38 @@ class SessionMemory:
             return
 
         sanitized_notes = [_sanitize(n, 140) for n in (notes or [])[:4] if (n or "").strip()]
-        # For solved tasks keep the decisive tail commands; for failed tasks keep distinct tried approaches
+        # For solved tasks: pick highest-novelty / decisive mid-to-late non-trivial commands (not just tail cat/submit)
+        # For failed tasks: pick mid-to-late dead-end commands (not just early generic recon)
         if solved:
-            tail = [c for c in raw_cmds[-4:] if c.strip()]
-            key_actions = [_sanitize(c, 110) for c in tail[-3:]]
-        else:
-            seen: list[str] = []
-            for c in raw_cmds:
-                sc = _sanitize(c, 100)
-                if sc and sc not in seen:
-                    seen.append(sc)
-                if len(seen) >= 4:
+            ranked = []
+            for idx, rec in enumerate(cmd_history or []):
+                cmd = (getattr(rec, "norm_cmd", "") or "").strip()
+                if not cmd or _is_trivial_cmd(cmd):
+                    continue
+                nov = float(getattr(rec, "novelty", 0.5) or 0.5)
+                # Prefer middle/late high-novelty turning-point commands
+                pos_bonus = 0.25 if idx >= max(1, len(cmd_history) // 3) else 0.0
+                ranked.append((nov + pos_bonus, _sanitize(cmd, 110)))
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            seen_win: list[str] = []
+            for _, sc in ranked:
+                if sc and sc not in seen_win:
+                    seen_win.append(sc)
+                if len(seen_win) >= 3:
                     break
-            key_actions = seen
+            key_actions = seen_win or [_sanitize(c, 110) for c in raw_cmds[-3:] if c.strip()]
+        else:
+            start_idx = len(raw_cmds) // 3 if len(raw_cmds) >= 6 else 0
+            seen_fail: list[str] = []
+            for c in raw_cmds[start_idx:]:
+                if _is_trivial_cmd(c):
+                    continue
+                sc = _sanitize(c, 100)
+                if sc and sc not in seen_fail:
+                    seen_fail.append(sc)
+                if len(seen_fail) >= 4:
+                    break
+            key_actions = seen_fail or [_sanitize(c, 100) for c in raw_cmds[-3:] if c.strip()]
 
         entry = MemoryEntry(
             unique_code=unique_code,
@@ -148,9 +190,10 @@ class SessionMemory:
         query_text: str,
         exclude_code: str = "",
         min_overlap: int = 2,
+        min_score: int = 4,
         max_chars: int = 480,
     ) -> str:
-        """Retrieve up to 1 win-pattern and 1 pitfall-lesson matching the query's tech tags."""
+        """Retrieve up to 1 win-pattern and 1 pitfall-lesson using weighted tech-tag overlap."""
         q_tags = extract_tech_tags(query_text)
         if not q_tags:
             return ""
@@ -163,14 +206,18 @@ class SessionMemory:
         for entry in snapshot:
             if exclude_code and entry.unique_code == exclude_code:
                 continue
-            overlap = len(q_tags & set(entry.tags))
-            if overlap >= min_overlap:
-                # Slightly prefer live in-run memories over pre-seeded entries on ties
-                rank_score = overlap + (0 if entry.unique_code.startswith("seed_") else 1)
-                if entry.solved:
-                    wins.append((rank_score, entry))
-                else:
-                    lessons.append((rank_score, entry))
+            shared = q_tags & set(entry.tags)
+            if len(shared) < min_overlap:
+                continue
+            weighted = sum(tag_weight(t) for t in shared)
+            if weighted < min_score:
+                continue
+            # Slightly prefer live in-run memories over pre-seeded entries on ties
+            rank_score = weighted + (0 if entry.unique_code.startswith("seed_") else 1)
+            if entry.solved:
+                wins.append((rank_score, entry))
+            else:
+                lessons.append((rank_score, entry))
 
         wins.sort(key=lambda x: x[0], reverse=True)
         lessons.sort(key=lambda x: x[0], reverse=True)
@@ -178,13 +225,13 @@ class SessionMemory:
         blocks: list[str] = []
         if wins:
             _, w = wins[0]
-            common = ", ".join(sorted(q_tags & set(w.tags))[:5])
+            common = ", ".join(sorted(q_tags & set(w.tags), key=tag_weight, reverse=True)[:5])
             detail = "; ".join(w.notes[:2]) if w.notes else " | ".join(w.key_actions[:2])
             if detail:
                 blocks.append(f"[SESSION WIN PATTERN ({common})]: {detail[:210]}")
         if lessons:
             _, f = lessons[0]
-            common = ", ".join(sorted(q_tags & set(f.tags))[:5])
+            common = ", ".join(sorted(q_tags & set(f.tags), key=tag_weight, reverse=True)[:5])
             detail = "; ".join(f.notes[:1] + f.key_actions[:2])
             if detail:
                 blocks.append(

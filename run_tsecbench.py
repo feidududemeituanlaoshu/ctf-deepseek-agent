@@ -327,6 +327,8 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self._max_rounds_ext = max_rounds_ext
         self._max_timeout_ext = max_timeout_ext
         self._enable_early_stop = enable_early_stop
+        if planner is not None:
+            self.loop_detector.set_max_rounds(getattr(planner, "max_rounds", 36))
 
     def call(self, command=None, timeout=45.0):
         result = super().call(command=command, timeout=timeout)
