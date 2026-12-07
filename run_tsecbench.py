@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from tsec_benchmark import (
     TSecBenchmark,
     TSecError,
+    TSecConnectionError,
     VpnCheckError,
     InvalidState,
     DuplicateSubmit,
@@ -263,16 +264,31 @@ def solve_one_challenge(
         f"flags={ch.correct_flag_count}/{ch.flag_count})"
     )
 
-    try:
-        started = client.start_challenge(ch.unique_code)
-    except ResourceUnavailable as e:
-        safe_print(f"[SKIP]  {ch.unique_code}: 资源暂不可用 ({e})")
-        return ch.unique_code, False, "resource_unavailable", 0.0, 0.0
-    except InvalidState as e:
-        safe_print(f"[SKIP]  {ch.unique_code}: 无法启动 ({e})")
-        if "max active" not in str(e).lower():
-            raise
-        return ch.unique_code, False, "max_active", 0.0, 0.0
+    started = None
+    for attempt in range(1, 5):
+        try:
+            started = client.start_challenge(ch.unique_code)
+            break
+        except ResourceUnavailable as e:
+            safe_print(f"[RETRY] {ch.unique_code}: 资源暂不可用 ({e})，等待 8s 后第 {attempt}/4 次重试")
+            time.sleep(8)
+        except TSecConnectionError as e:
+            safe_print(f"[RETRY] {ch.unique_code}: 启动接口超时/网络波动 ({e})，等待 5s 后第 {attempt}/4 次重试")
+            time.sleep(5)
+        except InvalidState as e:
+            if "max active" in str(e).lower():
+                safe_print(f"[WAIT]  {ch.unique_code}: 活跃容器槽位已满，等待 6s 后第 {attempt}/4 次重试")
+                time.sleep(6)
+            else:
+                safe_print(f"[STOP]  {ch.unique_code}: 任务状态不可启动 ({e})")
+                return ch.unique_code, False, "invalid_state", 0.0, 0.0
+        except TSecError as e:
+            safe_print(f"[SKIP]  {ch.unique_code}: 平台接口错误 ({e})")
+            return ch.unique_code, False, "platform_error", 0.0, 0.0
+
+    if started is None:
+        safe_print(f"[SKIP]  {ch.unique_code}: 多次重试仍无法启动容器，跳过本题")
+        return ch.unique_code, False, "start_failed", 0.0, 0.0
 
     spent = 0.0
     solved = False
@@ -374,6 +390,8 @@ def solve_one_challenge(
     finally:
         try:
             client.close_challenge(ch.unique_code)
+            # Brief cooldown so TSecBench finishes releasing the active container slot
+            time.sleep(2.0)
         except Exception as e:
             safe_print(f"[WARN]  failed to close {ch.unique_code}: {e}")
 

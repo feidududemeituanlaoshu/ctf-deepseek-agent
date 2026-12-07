@@ -108,6 +108,8 @@ class DeepSeekBackend(OpenAIBackend):
             api_key
             or os.getenv("DEEPSEEK_API_KEY")
             or os.getenv("OPENAI_API_KEY")
+            or os.getenv("LLM_API_KEY")
+            or os.getenv("API_KEY")
             or "EMPTY"
         )
 
