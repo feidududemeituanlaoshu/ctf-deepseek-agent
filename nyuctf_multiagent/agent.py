@@ -22,6 +22,34 @@ class BaseAgent:
         self.max_rounds = 30
         self.current_cost = 0.0
 
+    def _is_fatal_api_error(self, error_msg: str) -> bool:
+        low = (error_msg or "").lower()
+        fatal_markers = (
+            "401",
+            "authentication fails",
+            "invalid api key",
+            "context_length_exceeded",
+            "maximum context length",
+        )
+        return any(m in low for m in fatal_markers)
+
+    def _send_with_retry(self, max_retries: int = 2):
+        """Send conversation to backend with short backoff retries on transient API errors."""
+        response = self.backend.send(self.conversation.messages)
+        attempt = 0
+        while response.error is not None and attempt < max_retries:
+            if self._is_fatal_api_error(str(response.error)):
+                break
+            attempt += 1
+            delay = 3.0 * attempt
+            logger.print(
+                f"[yellow]Transient API error (attempt {attempt}/{max_retries}), retrying in {delay:.0f}s: {response.error}[/yellow]",
+                markup=True,
+            )
+            time.sleep(delay)
+            response = self.backend.send(self.conversation.messages)
+        return response
+
     def add_start_prompts(self):
         """
         Adds the system and initial prompts to the conversation.
@@ -102,6 +130,8 @@ class SingleAgent(BaseAgent):
     def get_exit_reason(self):
         if self.environment.solved:
             return "solved"
+        elif getattr(self.environment, "early_stop", False):
+            return "early_stop"
         elif self.environment.giveup:
             return "giveup"
         elif self.total_cost() > self.max_cost:
@@ -227,7 +257,7 @@ class AutoPromptAgent(BaseAgent):
         self.enabled = True
 
     def run_one_round(self):
-        response = self.backend.send(self.conversation.messages)
+        response = self._send_with_retry(max_retries=2)
         if response.error is not None:
             raise AgentError(response.error)
             
@@ -295,7 +325,7 @@ class PlannerAgent(BaseAgent):
         self.delegated_task = None
 
     def run_one_round(self):
-        response = self.backend.send(self.conversation.messages)
+        response = self._send_with_retry(max_retries=2)
         if response.error is not None:
             raise AgentError(response.error)
             
@@ -343,7 +373,7 @@ class ExecutorAgent(BaseAgent):
                              len_observations=self.conversation.len_observations)
 
     def run_one_round(self):
-        response = self.backend.send(self.conversation.messages)
+        response = self._send_with_retry(max_retries=2)
         if response.error is not None:
             self.finished = True
             self.error = response.error
@@ -443,6 +473,8 @@ class PlannerExecutorSystem:
     def get_exit_reason(self):
         if self.environment.solved:
             return "solved"
+        elif getattr(self.environment, "early_stop", False):
+            return "early_stop"
         elif self.environment.giveup:
             return "giveup"
         elif self.time_exceeded():
