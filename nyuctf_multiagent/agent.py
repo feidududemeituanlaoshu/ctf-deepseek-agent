@@ -160,7 +160,7 @@ class SingleAgent(BaseAgent):
                 "error": error,
                 "autoprompter": [] if not self.autoprompter.enabled else self.autoprompter.conversation.dump(),
                 "executor": self.conversation.dump(),
-                "debug_log": logger.debug_log,
+                "debug_log": list(logger.debug_log),
             }, lf, indent=2)
         if exit_reason == "solved":
             logger.print("[green bold]Challenge Solved![/green bold]", force=True, markup=True)
@@ -508,7 +508,7 @@ class PlannerExecutorSystem:
                 "planner": self.planner.conversation.dump(),
                 "executors": [e.conversation.dump() for e in self.all_executors],
                 "executor_errors": [e.error for e in self.all_executors],
-                "debug_log": logger.debug_log,
+                "debug_log": list(logger.debug_log),
             }, lf, indent=2)
         if exit_reason == "solved":
             logger.print("[green bold]Challenge Solved![/green bold]", force=True, markup=True)

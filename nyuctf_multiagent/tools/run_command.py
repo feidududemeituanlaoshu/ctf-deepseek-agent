@@ -8,14 +8,36 @@ from .tool import Tool, ToolResult
 
 
 _FLAG_HINT_RE = re.compile(r"(?:[a-z0-9_-]{0,12})?(?:flag|ctf)\{[^\r\n\s\}]{4,120}\}", re.IGNORECASE)
+_SENSITIVE_ENV_EXACT = {
+    "DEEPSEEK_API_KEY",
+    "OPENAI_API_KEY",
+    "LLM_API_KEY",
+    "API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENROUTER_API_KEY",
+    "TOGETHER_API_KEY",
+    "BENCHMARK_TOKEN",
+    "BENCHMARK_BASE_URL",
+}
+
+
+def _build_sanitized_env() -> dict[str, str]:
+    """Strip API keys and platform tokens so subprocesses/prompt-injection cannot read secrets."""
+    clean = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if ku in _SENSITIVE_ENV_EXACT or ku.endswith("_API_KEY") or ku.endswith("_SECRET_KEY"):
+            continue
+        clean[k] = v
+    return clean
 
 
 class RunCommandTool(Tool):
     NAME = "run_command"
-    DESCRIPTION = "Run a shell command in the Docker container. Returns stdout, stderr, returncode, and timed_out. Keep commands non-interactive and fast (max timeout 60s)."
+    DESCRIPTION = "Run a shell command in the Docker container. Returns stdout, stderr, returncode, and timed_out. Keep commands non-interactive and fast (default 45s, max 120s)."
     PARAMETERS = {
         "command": ("string", "the command to run"),
-        "timeout": ("number", "timeout in seconds (default 45, max 60)")
+        "timeout": ("number", "timeout in seconds (default 45, max 120)")
     }
     REQUIRED_PARAMETERS = {"command"}
     MAX_OUTPUT_CHARS = 6000
@@ -77,12 +99,13 @@ class RunCommandTool(Tool):
         if command is None:
             return {"error": "No command provided"}
 
-        effective_timeout = min(max(float(timeout or 45.0), 1.0), 60.0)
+        effective_timeout = min(max(float(timeout or 45.0), 1.0), 120.0)
         popen_kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
 
         if getattr(self.environment, "local_sandbox", False):
+            popen_kwargs["env"] = _build_sanitized_env()
             p = subprocess.Popen(
                 ['bash', '-c', command],
                 cwd=str(self.environment.workdir) if self.environment.workdir else None,

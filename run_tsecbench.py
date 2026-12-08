@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import socket
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dotenv import load_dotenv
@@ -207,6 +210,100 @@ def build_pivot_briefing(
     )
 
 
+_PORT_PROTOCOL_HINTS = {
+    "21": "FTP", "22": "SSH", "23": "Telnet", "25": "SMTP", "53": "DNS",
+    "88": "Kerberos/AD", "135": "MSRPC/AD", "139": "NetBIOS/SMB", "389": "LDAP/AD",
+    "445": "SMB", "464": "Kerberos-kpasswd", "1433": "MSSQL", "2368": "Ghost CMS",
+    "3268": "AD Global Catalog", "3306": "MySQL", "5005": "JDWP/Java Debug",
+    "5432": "PostgreSQL", "6379": "Redis", "7860": "Gradio/AI WebUI",
+    "8188": "ComfyUI", "9200": "Elasticsearch", "27017": "MongoDB",
+}
+
+
+def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
+    """Zero-turn <=3s read-only pre-recon executed before Turn 1 (preserves 100% KV Cache)."""
+    if not addrs:
+        return ""
+
+    lines: list[str] = []
+    # Annotate notable ports for multi-port / enterprise targets
+    port_tags = []
+    for raw in addrs[:10]:
+        cleaned = raw.replace("http://", "").replace("https://", "").split("/", 1)[0]
+        if ":" in cleaned:
+            _, p = cleaned.rsplit(":", 1)
+            if p in _PORT_PROTOCOL_HINTS:
+                port_tags.append(f":{p}({_PORT_PROTOCOL_HINTS[p]})")
+    if port_tags:
+        lines.append("Detected service port hints: " + ", ".join(dict.fromkeys(port_tags)))
+
+    first = addrs[0].replace("http://", "").replace("https://", "").split("/", 1)[0]
+    host, port_s = (first.rsplit(":", 1) if ":" in first else (first, "80"))
+    try:
+        port_i = int(port_s)
+    except ValueError:
+        port_i = 80
+
+    if server_type == "web":
+        scheme = "https" if port_i == 443 else "http"
+        base_url = f"{scheme}://{host}:{port_i}"
+        try:
+            req = urllib.request.Request(base_url + "/", headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                resp = urllib.request.urlopen(req, timeout=2.5)
+                status = resp.status
+                headers = resp.headers
+                body = resp.read(2048).decode("utf-8", errors="ignore")
+            except urllib.error.HTTPError as he:
+                status = he.code
+                headers = he.headers
+                body = he.read(1024).decode("utf-8", errors="ignore")
+            hdr_bits = []
+            for hk in ("Server", "X-Powered-By", "Set-Cookie", "Location", "Content-Type"):
+                hv = headers.get(hk)
+                if hv:
+                    hdr_bits.append(f"{hk}: {hv[:90]}")
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+            title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
+            snippet = re.sub(r"\s+", " ", body).strip()[:320]
+            lines.append(f"HTTP GET / -> {status}" + (f" | title='{title}'" if title else ""))
+            if hdr_bits:
+                lines.append("Headers: " + " ; ".join(hdr_bits))
+            if snippet:
+                lines.append(f"Body snippet: {snippet}")
+        except Exception:
+            pass
+
+        # Quick robots.txt probe (1.2s)
+        try:
+            req_r = urllib.request.Request(base_url + "/robots.txt", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req_r, timeout=1.2) as rresp:
+                if rresp.status == 200:
+                    rbody = rresp.read(400).decode("utf-8", errors="ignore").strip()
+                    if rbody and "<html" not in rbody.lower():
+                        lines.append("robots.txt: " + re.sub(r"\s+", " ", rbody)[:220])
+        except Exception:
+            pass
+    elif server_type == "nc":
+        try:
+            with socket.create_connection((host, port_i), timeout=2.0) as sock:
+                sock.settimeout(1.5)
+                try:
+                    banner = sock.recv(512).decode("utf-8", errors="backslashreplace").strip()
+                except socket.timeout:
+                    banner = ""
+                if banner:
+                    lines.append("TCP banner: " + re.sub(r"\s+", " ", banner)[:260])
+                else:
+                    lines.append(f"TCP {host}:{port_i} accepted connection (no immediate banner).")
+        except Exception:
+            pass
+
+    if not lines:
+        return ""
+    return "[AUTO PRE-RECON (zero-turn read-only probe)]\n" + "\n".join(f"- {l}" for l in lines)
+
+
 class TSecBenchChallenge:
     """Adapter presenting a TSecBench Challenge + StartResult to PlannerExecutorSystem."""
 
@@ -268,6 +365,9 @@ class TSecBenchChallenge:
         )
         if pivot_briefing:
             self.description = f"{self.description}\n\n{pivot_briefing}"
+        prerecon = run_auto_prerecon(addrs, self.server_type)
+        if prerecon:
+            self.description = f"{self.description}\n\n{prerecon}"
 
     def start_challenge_container(self):
         return
@@ -356,6 +456,16 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         r"\{(?:example|test|fake|dummy|placeholder|your[_-]?flag|flag[_-]?here|xxx+|\.\.\.|12345+|sample|demo)\}",
         re.IGNORECASE,
     )
+    _CODE_NOISE_RE = re.compile(r"[;()\"'<>\$,\t\\]")
+
+    @classmethod
+    def _is_plausible_flag(cls, cand: str) -> bool:
+        if not cand or "{" not in cand or not cand.endswith("}"):
+            return False
+        inner = cand[cand.index("{") + 1 : -1]
+        if len(inner) < 6 or cls._CODE_NOISE_RE.search(inner):
+            return False
+        return not cls._FAKE_FLAG_RE.search(cand)
 
     def __init__(
         self,
@@ -429,14 +539,14 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
                 if (
                     cand
                     and cand not in self._tried_flags
-                    and not self._FAKE_FLAG_RE.search(cand)
+                    and self._is_plausible_flag(cand)
                 ):
                     self._tried_flags.add(cand)
                     candidates.append(cand)
 
             if candidates:
                 notes = []
-                for cand in candidates[:5]:
+                for cand in candidates[:2]:
                     sub_res = self.submit_tool.call(flag=cand)
                     if sub_res.get("success"):
                         notes.append(f"[AUTO-SUBMIT ACCEPTED] {cand} -> {sub_res.get('message', 'OK')}")
@@ -521,6 +631,16 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
                 f"  [STAGE-REFRESH] {self.environment.challenge.name}: flag #{accepted_now} accepted "
                 f"-> refreshed horizon to {self._planner.max_rounds} rounds / {self._multiagent.max_time}s"
             )
+            # Append tail working-state anchor (preserves Append-Only KV Cache while curing Lost-in-the-Middle)
+            total_fl = getattr(self.environment.challenge.ch, "flag_count", 1) or 1
+            anchor_lines = [
+                f"[WORKING STATE ANCHOR] Progress: {accepted_now}/{total_fl} flags accepted. "
+                f"Horizon refreshed to {self._planner.max_rounds} rounds / {self._multiagent.max_time}s. "
+                "Focus strictly on remaining stage(s)."
+            ]
+            if notes:
+                anchor_lines.append("[CONFIRMED NOTES]\n" + "\n".join(f"- {n}" for n in notes[-6:]))
+            result["stage_anchor"] = "\n".join(anchor_lines)
 
         # 3) Dynamic Horizon Control: early-stop zero-gain deadlocks, strict +90s extension on hard progress
         if self._enable_early_stop and self.loop_detector.should_early_stop(

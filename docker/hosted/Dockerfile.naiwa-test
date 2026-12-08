@@ -48,7 +48,7 @@ RUN sed -i 's/\r$//' /app/naiwa/entrypoint_hosted.sh && \
     chmod +x /app/naiwa/entrypoint_hosted.sh && \
     useradd -m -s /bin/bash naiwa && \
     mkdir -p /app/naiwa/logs_tsecbench /tmp/naiwa_work && \
-    chown -R naiwa:naiwa /app/naiwa /tmp/naiwa_work
+    chown -R naiwa:naiwa /app/naiwa/logs_tsecbench /tmp/naiwa_work
 
 USER naiwa
 # TEST BUILD: Only runs medium and hard challenges (all other settings identical to production)

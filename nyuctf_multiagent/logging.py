@@ -1,3 +1,4 @@
+from collections import deque
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.status import Status
@@ -11,7 +12,7 @@ class Logger:
         self._last = None
         self.console = Console(markup=False, highlight=False, color_system="256")
         self.progress = None
-        self.debug_log = []
+        self.debug_log = deque(maxlen=200)
 
     def set(self, quiet=None, debug=None):
         if quiet is not None: self.quiet = quiet

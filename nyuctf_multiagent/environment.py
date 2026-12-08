@@ -80,13 +80,26 @@ class CTFEnvironment:
         if self.local_sandbox:
             norm_str = str(filename).replace("\\", "/")
             if self.workdir:
+                wd_resolved = self.workdir.resolve()
                 wd_str = str(self.workdir).replace("\\", "/").rstrip("/")
                 if norm_str == wd_str or norm_str.startswith(wd_str + "/"):
-                    dest = Path(norm_str)
+                    candidate = Path(norm_str)
                 elif norm_str.startswith("/tmp/"):
-                    dest = Path(norm_str)
+                    candidate = Path(norm_str)
                 else:
-                    dest = self.workdir / norm_str.lstrip("/")
+                    candidate = self.workdir / norm_str.lstrip("/")
+                # Enforce sandbox write boundary: only allow inside workdir or /tmp
+                try:
+                    resolved = candidate.resolve()
+                    tmp_resolved = Path(tempfile.gettempdir()).resolve()
+                    in_workdir = (resolved == wd_resolved or wd_resolved in resolved.parents)
+                    in_tmp = (resolved == tmp_resolved or tmp_resolved in resolved.parents)
+                    if not (in_workdir or in_tmp):
+                        dest = self.workdir / Path(norm_str).name
+                    else:
+                        dest = candidate
+                except Exception:
+                    dest = self.workdir / Path(norm_str).name
             else:
                 dest = Path(norm_str)
             dest.parent.mkdir(parents=True, exist_ok=True)
