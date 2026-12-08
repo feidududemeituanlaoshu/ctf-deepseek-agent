@@ -16,7 +16,7 @@ RUN apt-get update -o Acquire::Retries=5 && \
     jq vim unzip zip p7zip-full file bc git openssh-client xxd \
     gcc libc6-dev binutils gdb strace upx-ucl \
     libgmp-dev libmpfr-dev libmpc-dev libssl-dev libffi-dev \
-    binwalk exiftool foremost steghide fcrackzip sqlmap tshark \
+    binwalk exiftool foremost steghide fcrackzip sqlmap \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app/naiwa
@@ -30,6 +30,11 @@ RUN pip install --retries 5 --upgrade pip && \
     requests beautifulsoup4 flask-unsign pyjwt scapy pillow ropper \
     paramiko pymysql psycopg2-binary pymongo redis ldap3 lxml && \
     pip uninstall -y pathlib || true
+
+# Separate slim layer for tshark so cached base apt/pip layers are preserved
+RUN apt-get update -o Acquire::Retries=5 && \
+    apt-get install -y --no-install-recommends -o Acquire::Retries=5 tshark && \
+    rm -rf /var/lib/apt/lists/*
 
 # Copy naiwa agent codebase and compact 0.48MB offline knowledge base
 COPY nyuctf_multiagent ./nyuctf_multiagent
