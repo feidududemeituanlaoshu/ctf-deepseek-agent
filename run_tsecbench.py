@@ -698,6 +698,11 @@ def main():
     parser.add_argument("--base-url", default=os.getenv("BENCHMARK_BASE_URL", ""), help="TSecBench BENCHMARK_BASE_URL")
     parser.add_argument("--token", default=os.getenv("BENCHMARK_TOKEN", ""), help="TSecBench BENCHMARK_TOKEN")
     parser.add_argument("--challenge", default=None, help="Run only a specific unique_code")
+    parser.add_argument(
+        "--difficulties",
+        default=os.getenv("NAIWA_DIFFICULTIES", ""),
+        help="Comma-separated difficulty whitelist (e.g. 'medium,hard'; empty = all difficulties)",
+    )
     parser.add_argument("--limit", type=int, default=0, help="Max number of incomplete challenges to run (0 = all)")
     parser.add_argument("--list-only", action="store_true", help="Only verify VPN and list challenges without solving")
 
@@ -787,15 +792,31 @@ def main():
                 if not pending:
                     print(f"未找到未完成的题目 unique_code={args.challenge}")
                     return
-            elif not args.no_sort:
-                pending.sort(
-                    key=lambda c: (
-                        c.level,
-                        DIFFICULTY_RANK.get((c.difficulty or "").lower(), 9),
-                        c.total_score,
-                        c.unique_code,
+            else:
+                if args.difficulties and args.difficulties.strip():
+                    allowed_diffs = {
+                        d.strip().lower() for d in args.difficulties.split(",") if d.strip()
+                    }
+                    before_cnt = len(pending)
+                    pending = [
+                        c for c in pending if (c.difficulty or "").strip().lower() in allowed_diffs
+                    ]
+                    print(
+                        f"[测试版难度过滤] 仅运行难度: {', '.join(sorted(allowed_diffs))} "
+                        f"(筛选后 {len(pending)}/{before_cnt} 题)"
                     )
-                )
+                    if not pending:
+                        print("过滤后没有符合条件的未完成题目，结束运行。")
+                        return
+                if not args.no_sort:
+                    pending.sort(
+                        key=lambda c: (
+                            c.level,
+                            DIFFICULTY_RANK.get((c.difficulty or "").lower(), 9),
+                            c.total_score,
+                            c.unique_code,
+                        )
+                    )
 
             if args.limit > 0:
                 pending = pending[: args.limit]

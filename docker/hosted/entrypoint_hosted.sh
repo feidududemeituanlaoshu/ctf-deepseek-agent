@@ -16,4 +16,5 @@ exec python -X utf8 run_tsecbench.py \
     --max-timeout-ext "${NAIWA_MAX_TIMEOUT_EXT:-660}" \
     --max-cost "${NAIWA_MAX_COST:-0.45}" \
     --total-budget "${NAIWA_TOTAL_BUDGET:-25.0}" \
+    --difficulties "${NAIWA_DIFFICULTIES:-}" \
     "$@"
