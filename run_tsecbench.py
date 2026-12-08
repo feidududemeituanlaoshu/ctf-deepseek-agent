@@ -129,6 +129,33 @@ def compute_adaptive_horizon(
 _OLD_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
+def classify_retry_class(
+    exit_reason: str,
+    notes: list[str],
+    accepted_flags: int = 0,
+    reflexion_count: int = 0,
+) -> str:
+    """Classify an unsolved Pass-1 task into 'B' (clear lead, high priority) or 'C' (dead-end, lower priority)."""
+    if accepted_flags > 0:
+        return "B"
+    if notes and exit_reason != "early_stop" and reflexion_count < 2:
+        return "B"
+    return "C"
+
+
+def fetch_platform_hint(client: TSecBenchmark, unique_code: str) -> str:
+    """Safely fetch the official TSecBench platform hint for a challenge (used only in Pass 2)."""
+    try:
+        res = client.get_hint(unique_code)
+        hint_text = (getattr(res, "hint", None) or "").strip()
+        if hint_text:
+            safe_print(f"  [HINT]  {unique_code}: unlocked official platform hint ({len(hint_text)} chars)")
+        return hint_text
+    except Exception as e:
+        safe_print(f"  [HINT]  {unique_code}: unable to fetch hint ({e})")
+        return ""
+
+
 def _scrub_stale_ip(text: str) -> str:
     return _OLD_IP_RE.sub("<OLD_TARGET_IP>", text or "")
 
@@ -350,6 +377,10 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self._horizon_extended: bool = False
         self._auto_kb_used: bool = False
         self._last_seen_accepted_flags: int = 0
+        self._hint_client = None
+        self._hint_unique_code: str = ""
+        self._allow_mid_pass_hint: bool = False
+        self._mid_pass_hint_used: bool = False
 
     def bind_horizon(
         self,
@@ -359,14 +390,20 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         max_timeout_ext: int = 660,
         enable_early_stop: bool = True,
         early_stop_min_step: int = 20,
+        hint_client=None,
+        hint_unique_code: str = "",
+        allow_mid_pass_hint: bool = False,
     ):
-        """Attach planner and system handles for dynamic horizon control and early-stopping."""
+        """Attach planner and system handles for dynamic horizon control, early-stopping, and on-demand Pass-2 hints."""
         self._planner = planner
         self._multiagent = multiagent
         self._max_rounds_ext = max_rounds_ext
         self._max_timeout_ext = max_timeout_ext
         self._enable_early_stop = enable_early_stop
         self._early_stop_min_step = early_stop_min_step
+        self._hint_client = hint_client
+        self._hint_unique_code = hint_unique_code
+        self._allow_mid_pass_hint = allow_mid_pass_hint
         if planner is not None:
             self.loop_detector.set_max_rounds(getattr(planner, "max_rounds", 36))
 
@@ -440,6 +477,17 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
                     )
                     if mem_hint:
                         extra_blocks.append(mem_hint)
+                # For B-class Pass-2 runs, unlock official platform hint on demand if stuck mid-run
+                if (
+                    self._allow_mid_pass_hint
+                    and not self._mid_pass_hint_used
+                    and self._hint_client is not None
+                    and self._hint_unique_code
+                ):
+                    self._mid_pass_hint_used = True
+                    p_hint = fetch_platform_hint(self._hint_client, self._hint_unique_code)
+                    if p_hint:
+                        extra_blocks.append(f"[OFFICIAL PLATFORM HINT]\n{p_hint[:800]}")
 
             if extra_blocks:
                 reflexion = reflexion + "\n\n" + "\n\n".join(extra_blocks)
@@ -457,10 +505,10 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         ):
             delta = accepted_now - self._last_seen_accepted_flags
             self._last_seen_accepted_flags = accepted_now
-            self._planner.max_rounds = min(self._planner.max_rounds + 15 * delta, 75)
+            self._planner.max_rounds = min(self._planner.max_rounds + 15 * delta, 95)
             self.loop_detector.set_max_rounds(self._planner.max_rounds)
             if self._multiagent.max_time is not None:
-                self._multiagent.max_time = min(self._multiagent.max_time + 240 * delta, 960)
+                self._multiagent.max_time = min(self._multiagent.max_time + 240 * delta, 1800)
             safe_print(
                 f"  [STAGE-REFRESH] {self.environment.challenge.name}: flag #{accepted_now} accepted "
                 f"-> refreshed horizon to {self._planner.max_rounds} rounds / {self._multiagent.max_time}s"
@@ -489,9 +537,9 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
             if (near_round_limit or near_time_limit) and self.loop_detector.has_active_progress(
                 has_partial_flag=has_partial
             ):
-                new_rounds = min(self._planner.max_rounds + 6, self._max_rounds_ext)
+                new_rounds = min(self._planner.max_rounds + 8, self._max_rounds_ext)
                 new_time = (
-                    min(self._multiagent.max_time + 90, self._max_timeout_ext)
+                    min(self._multiagent.max_time + 120, self._max_timeout_ext)
                     if self._multiagent.max_time is not None
                     else None
                 )
@@ -537,11 +585,12 @@ def solve_one_challenge(
     pivot_briefing: str = "",
     session_memory: SessionMemory | None = None,
     workers: int = 3,
-) -> tuple[str, bool, str, float, float, str]:
+    retry_class: str = "",
+) -> tuple[str, bool, str, float, float, str, str]:
     with budget_lock:
         remaining_budget = args.total_budget - budget_state["spent"]
         if remaining_budget <= 0.001:
-            return ch.unique_code, False, "total_budget_reached", 0.0, 0.0, ""
+            return ch.unique_code, False, "total_budget_reached", 0.0, 0.0, "", "C"
         elapsed_run = time.time() - budget_state.get("run_start", time.time())
         remaining_secs = max(120.0, args.run_budget_secs - elapsed_run)
         remaining_tasks = max(1, budget_state.get("remaining_tasks", 1))
@@ -554,8 +603,17 @@ def solve_one_challenge(
         base_timeout=args.task_timeout,
         base_rounds=args.planner_rounds,
     )
+    is_multi_flag = (getattr(ch, "flag_count", 1) or 1) >= 2
+    # In Pass 2, B-class (promising lead) gets relaxed horizon to finish cleanly
+    if pass_num >= 2 and retry_class == "B":
+        if is_multi_flag:
+            eff_timeout = min(1500, max(int(eff_timeout * 1.8), 720))
+            eff_rounds = min(75, max(eff_rounds + 15, 55))
+        else:
+            eff_timeout = min(720, max(int(eff_timeout * 1.5), 480))
+            eff_rounds = min(55, max(eff_rounds + 10, 45))
 
-    tag = f"{tier}/P{pass_num}"
+    tag = f"{tier}/P{pass_num}" + (f"/{retry_class}" if retry_class else "")
     safe_print(
         f"[START] [{tag}] {ch.unique_code} (score={ch.total_score}, level={ch.level}, "
         f"diff={ch.difficulty}, flags={ch.correct_flag_count}/{ch.flag_count}, "
@@ -579,25 +637,32 @@ def solve_one_challenge(
                 time.sleep(6)
             else:
                 safe_print(f"[STOP]  [{tag}] {ch.unique_code}: 任务状态不可启动 ({e})")
-                return ch.unique_code, False, "invalid_state", 0.0, 0.0, ""
+                return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C"
         except TSecError as e:
             safe_print(f"[SKIP]  [{tag}] {ch.unique_code}: 平台接口错误 ({e})")
-            return ch.unique_code, False, "platform_error", 0.0, 0.0, ""
+            return ch.unique_code, False, "platform_error", 0.0, 0.0, "", "C"
 
     if started is None:
         safe_print(f"[SKIP]  [{tag}] {ch.unique_code}: 多次重试仍无法启动容器，跳过本题")
-        return ch.unique_code, False, "start_failed", 0.0, 0.0, ""
+        return ch.unique_code, False, "start_failed", 0.0, 0.0, "", "C"
 
     spent = 0.0
     solved = False
     exit_reason = "unknown"
     failure_digest = ""
+    out_retry_class = "C"
     t0 = time.time()
     environment = None
     run_cmd_tool = None
 
     try:
         combined_briefing = pivot_briefing
+        # C-class Pass-2 (no lead in Pass 1): unlock official hint upfront before starting
+        if pass_num >= 2 and retry_class == "C" and not args.no_pass2_hint:
+            p_hint = fetch_platform_hint(client, ch.unique_code)
+            if p_hint:
+                hint_block = f"[OFFICIAL PLATFORM HINT]\n{p_hint[:1000]}"
+                combined_briefing = f"{combined_briefing}\n\n{hint_block}".strip() if combined_briefing else hint_block
         if session_memory is not None and pass_num == 1:
             mem_ctx = session_memory.retrieve(
                 ch.description or "",
@@ -622,8 +687,7 @@ def solve_one_challenge(
         environment.tools["submit_flag"] = submit_tool
 
         config = load_config(config_f, args=args)
-        is_multi_flag = (getattr(ch, "flag_count", 1) or 1) >= 2
-        base_task_cost = max(config.experiment.max_cost * 2.0, 0.90) if is_multi_flag else config.experiment.max_cost
+        base_task_cost = max(config.experiment.max_cost * 3.0, 1.20) if is_multi_flag else config.experiment.max_cost
         effective_max_cost = min(base_task_cost, remaining_budget)
         planner_rounds = eff_rounds if eff_rounds > 0 else config.planner.max_rounds
         executor_rounds = args.executor_rounds if args.executor_rounds > 0 else config.executor.max_rounds
@@ -704,6 +768,7 @@ def solve_one_challenge(
             logfile=logfile,
         ) as multiagent:
             early_stop_min = 28 if remaining_tasks <= 12 else 20
+            allow_mid_hint = (pass_num >= 2 and retry_class == "B" and not args.no_pass2_hint)
             run_cmd_tool.bind_horizon(
                 planner=planner,
                 multiagent=multiagent,
@@ -711,6 +776,9 @@ def solve_one_challenge(
                 max_timeout_ext=args.max_timeout_ext,
                 enable_early_stop=not args.no_early_stop,
                 early_stop_min_step=early_stop_min,
+                hint_client=client if allow_mid_hint else None,
+                hint_unique_code=ch.unique_code if allow_mid_hint else "",
+                allow_mid_pass_hint=allow_mid_hint,
             )
             multiagent.run()
             spent = multiagent.total_cost()
@@ -730,6 +798,8 @@ def solve_one_challenge(
                 pass
         total_flags = getattr(ch, "flag_count", 1) or 1
         if not solved and exit_reason not in _NON_RETRYABLE_REASONS:
+            refl_cnt = run_cmd_tool.loop_detector.reflexion_count if run_cmd_tool is not None else 0
+            out_retry_class = classify_retry_class(exit_reason, notes, accepted_cnt, refl_cnt)
             failure_digest = build_pivot_briefing(
                 exit_reason,
                 notes,
@@ -765,7 +835,7 @@ def solve_one_challenge(
         f"[{status_tag}] [{tag}] {ch.unique_code:<10} reason={exit_reason:<14} "
         f"time={elapsed:5.1f}s cost=${spent:.4f} (total=${cum_spent:.4f}/${args.total_budget:.2f})"
     )
-    return ch.unique_code, solved, exit_reason, elapsed, spent, failure_digest
+    return ch.unique_code, solved, exit_reason, elapsed, spent, failure_digest, out_retry_class
 
 
 def main():
@@ -790,7 +860,13 @@ def main():
         "--no-t3-retry",
         action="store_true",
         default=(os.getenv("NAIWA_T3_RETRY", "1").strip() == "0"),
-        help="Disable Best-of-2 pivot retry for unsolved T3 challenges (enabled by default; set NAIWA_T3_RETRY=0 to disable)",
+        help="Disable Pass-2 A/B/C retry for unsolved challenges (enabled by default; set NAIWA_T3_RETRY=0 to disable)",
+    )
+    parser.add_argument(
+        "--no-pass2-hint",
+        action="store_true",
+        default=(os.getenv("NAIWA_PASS2_HINT", "1").strip() == "0"),
+        help="Disable automatic official platform get_hint() during Pass 2 (Pass 1 never calls get_hint)",
     )
     parser.add_argument("--no-sort", action="store_true", help="Keep platform order instead of 3-tier adaptive scheduling")
     parser.add_argument("--context-window", type=int, default=0, help="Planner sliding window of full observations (default: 0=append-only for max KV Cache hit)")
@@ -925,16 +1001,16 @@ def main():
             ) -> list[tuple]:
                 """Barrier-free continuous worker pool: zero idle slots across T1->T2->T3 transitions."""
                 nonlocal solved_count
-                failed_t3: list[tuple] = []
+                failed_retryable: list[tuple] = []
                 if not queue_items:
-                    return failed_t3
+                    return failed_retryable
 
                 if pool_workers == 1:
-                    for ch_item, tier_label, briefing in queue_items:
+                    for ch_item, tier_label, briefing, r_cls in queue_items:
                         if budget_state["spent"] >= args.total_budget:
                             print(f"[总预算熔断] 已达到上限 ${args.total_budget:.2f}，安全停止后续题目。")
                             break
-                        _, ok, reason, _, _, digest = solve_one_challenge(
+                        _, ok, reason, _, _, digest, next_r_cls = solve_one_challenge(
                             client,
                             ch_item,
                             args,
@@ -948,11 +1024,12 @@ def main():
                             pivot_briefing=briefing,
                             session_memory=session_memory,
                             workers=pool_workers,
+                            retry_class=r_cls,
                         )
                         if ok:
                             solved_count += 1
                         elif reason not in _NON_RETRYABLE_REASONS and digest:
-                            failed_t3.append((ch_item, tier_label, digest))
+                            failed_retryable.append((ch_item, tier_label, digest, next_r_cls))
                 else:
                     with ThreadPoolExecutor(max_workers=pool_workers) as pool:
                         fut_to_meta = {
@@ -971,50 +1048,63 @@ def main():
                                 briefing,
                                 session_memory,
                                 pool_workers,
+                                r_cls,
                             ): (ch_item, tier_label)
-                            for ch_item, tier_label, briefing in queue_items
+                            for ch_item, tier_label, briefing, r_cls in queue_items
                         }
                         for fut in as_completed(fut_to_meta):
                             ch_item, tier_label = fut_to_meta[fut]
-                            _, ok, reason, _, _, digest = fut.result()
+                            _, ok, reason, _, _, digest, next_r_cls = fut.result()
                             if ok:
                                 solved_count += 1
                             elif reason not in _NON_RETRYABLE_REASONS and digest:
-                                failed_t3.append((ch_item, tier_label, digest))
-                return failed_t3
+                                failed_retryable.append((ch_item, tier_label, digest, next_r_cls))
+                return failed_retryable
 
             if args.no_sort or args.challenge or len(pending) <= 1:
-                run_pipeline([(c, "ALL", "") for c in pending], workers, pass_num=1)
+                run_pipeline([(c, "ALL", "", "") for c in pending], workers, pass_num=1)
             else:
                 tiers = classify_challenges_into_tiers(pending)
                 print(
                     f"[三级流水线调度] 无屏障 {workers}路连续并发 | "
                     f"T1(快速)={len(tiers['T1'])}题 -> T2(标准)={len(tiers['T2'])}题 -> T3(高分)={len(tiers['T3'])}题 | "
-                    f"自适应总时长={args.run_budget_secs}s | 跨题记忆库=开 | T3二刷={'开' if enable_t3_retry else '关'}"
+                    f"自适应总时长={args.run_budget_secs}s | 跨题记忆库=开 | "
+                    f"A/B/C二刷={'开' if enable_t3_retry else '关'} | 二刷提示={'开' if not args.no_pass2_hint else '关'}"
                 )
                 ordered_pass1 = (
-                    [(c, "T1", "") for c in tiers["T1"]]
-                    + [(c, "T2", "") for c in tiers["T2"]]
-                    + [(c, "T3", "") for c in tiers["T3"]]
+                    [(c, "T1", "", "") for c in tiers["T1"]]
+                    + [(c, "T2", "", "") for c in tiers["T2"]]
+                    + [(c, "T3", "", "") for c in tiers["T3"]]
                 )
-                t3_failed = run_pipeline(ordered_pass1, workers, pass_num=1)
+                failed_pass1 = run_pipeline(ordered_pass1, workers, pass_num=1)
 
                 rem_time = args.run_budget_secs - (time.time() - budget_state["run_start"])
                 if (
                     enable_t3_retry
-                    and t3_failed
+                    and failed_pass1
                     and (args.total_budget - budget_state["spent"]) > 0.10
                     and rem_time > 180
                 ):
-                    t3_failed.sort(key=lambda item: -(getattr(item[0], "total_score", 0) or 0))
+                    # B-class (promising lead / partial flags) runs strictly BEFORE C-class (dead-end), sorted by remaining score
+                    def _pass2_sort_key(item):
+                        c_obj, _, _, r_cls = item
+                        total_sc = getattr(c_obj, "total_score", 0) or 0
+                        total_fl = max(1, getattr(c_obj, "flag_count", 1) or 1)
+                        done_fl = getattr(c_obj, "correct_flag_count", 0) or 0
+                        rem_sc = total_sc * max(0.25, (total_fl - done_fl) / total_fl)
+                        return (0 if r_cls == "B" else 1, -rem_sc)
+
+                    failed_pass1.sort(key=_pass2_sort_key)
+                    b_cnt = sum(1 for it in failed_pass1 if it[3] == "B")
+                    c_cnt = len(failed_pass1) - b_cnt
                     with budget_lock:
-                        budget_state["remaining_tasks"] = len(t3_failed)
+                        budget_state["remaining_tasks"] = len(failed_pass1)
                     print(
-                        f"\n[T3 二刷冲刺] 启动 {len(t3_failed)} 道未解高分 T3 题目换思路重试 "
-                        f"(Best-of-2, {t3_workers}路并发, 剩余时间={int(rem_time)}s, "
-                        f"剩余预算=${args.total_budget - budget_state['spent']:.2f})..."
+                        f"\n[A/B/C 分层二刷] 启动 {len(failed_pass1)} 道未解题目 "
+                        f"(B类高把握={b_cnt}题优先/放宽时限 -> C类换思路={c_cnt}题领提示, "
+                        f"{t3_workers}路并发, 剩余时间={int(rem_time)}s, 剩余预算=${args.total_budget - budget_state['spent']:.2f})..."
                     )
-                    run_pipeline(t3_failed, t3_workers, pass_num=2)
+                    run_pipeline(failed_pass1, t3_workers, pass_num=2)
 
             print(
                 f"\n=== 本轮评测结束：完成 {solved_count}/{len(pending)} 题 | "
