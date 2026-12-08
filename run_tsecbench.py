@@ -126,8 +126,14 @@ def compute_adaptive_horizon(
     return eff_timeout, eff_rounds
 
 
-def build_pivot_briefing(exit_reason: str, notes: list[str], cmd_history: list) -> str:
-    """Build a concise Pass-2 pivot briefing from Pass-1 notes and tried commands."""
+def build_pivot_briefing(
+    exit_reason: str,
+    notes: list[str],
+    cmd_history: list,
+    accepted_flags: int = 0,
+    total_flags: int = 1,
+) -> str:
+    """Build a concise Pass-2 briefing: continuation mode for partial-flag multi-stage tasks, pivot mode for 0-flag misses."""
     seen: list[str] = []
     for rec in cmd_history:
         cmd = (getattr(rec, "norm_cmd", "") or "").strip()
@@ -136,14 +142,24 @@ def build_pivot_briefing(exit_reason: str, notes: list[str], cmd_history: list) 
         if len(seen) >= 6:
             break
 
-    notes_lines = "\n".join(f"  - {n[:120]}" for n in (notes or [])[:5]) or "  - (none saved)"
+    notes_lines = "\n".join(f"  - {n[:120]}" for n in (notes or [])[:6]) or "  - (none saved)"
     tried_lines = "\n".join(f"  - {c}" for c in seen) or "  - (no commands recorded)"
+
+    if accepted_flags > 0 and total_flags > 1:
+        return (
+            f"[MULTI-STAGE CONTINUATION BRIEFING — Attempt 2 ({accepted_flags}/{total_flags} flags already solved)]\n"
+            f"- Attempt 1 already succeeded on earlier stage(s) and exited via '{exit_reason}'.\n"
+            f"- Confirmed facts & foothold clues from Attempt 1 (REUSE directly to quickly reach the next stage):\n{notes_lines}\n"
+            f"- Reference commands from Attempt 1:\n{tried_lines}\n"
+            f"- STRATEGY FOR ATTEMPT 2: Rapidly reproduce the confirmed Stage-1 access, then dedicate your budget to discovering the remaining stage(s) and flag(s)."
+        )
+
     return (
         f"[SECOND-PASS PIVOT BRIEFING — Fresh Best-of-2 Attempt]\n"
         f"- Attempt 1 exited via '{exit_reason}' without recovering all flags.\n"
         f"- Verified facts from Attempt 1 (reuse directly, do NOT waste turns rediscovering):\n{notes_lines}\n"
         f"- Dead-end commands/approaches already tried in Attempt 1 (DO NOT repeat these):\n{tried_lines}\n"
-        f"- MANDATORY PIVOT: Start from a genuinely different attack surface, endpoint, protocol, or hypothesis."
+        f"- MANDATORY PIVOT: Start from a genuinely different angle, endpoint, protocol, or hypothesis."
     )
 
 
@@ -310,16 +326,19 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self._max_rounds_ext: int = 52
         self._max_timeout_ext: int = 660
         self._enable_early_stop: bool = True
+        self._early_stop_min_step: int = 20
         self._horizon_extended: bool = False
         self._auto_kb_used: bool = False
+        self._last_seen_accepted_flags: int = 0
 
     def bind_horizon(
         self,
         planner,
         multiagent,
         max_rounds_ext: int = 52,
-        max_timeout_ext: int = 720,
+        max_timeout_ext: int = 660,
         enable_early_stop: bool = True,
+        early_stop_min_step: int = 20,
     ):
         """Attach planner and system handles for dynamic horizon control and early-stopping."""
         self._planner = planner
@@ -327,6 +346,7 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self._max_rounds_ext = max_rounds_ext
         self._max_timeout_ext = max_timeout_ext
         self._enable_early_stop = enable_early_stop
+        self._early_stop_min_step = early_stop_min_step
         if planner is not None:
             self.loop_detector.set_max_rounds(getattr(planner, "max_rounds", 36))
 
@@ -406,10 +426,30 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
             result["reflexion_hint"] = reflexion
 
         steps = len(self.loop_detector.history)
-        has_partial = self.submit_tool.accepted_flags > 0
+        accepted_now = self.submit_tool.accepted_flags
+        has_partial = accepted_now > 0
+
+        # 2b) Per-flag stage refresh: each accepted non-final flag grants +15 rounds / +240s for the next stage
+        if (
+            accepted_now > self._last_seen_accepted_flags
+            and self._planner is not None
+            and self._multiagent is not None
+        ):
+            delta = accepted_now - self._last_seen_accepted_flags
+            self._last_seen_accepted_flags = accepted_now
+            self._planner.max_rounds = min(self._planner.max_rounds + 15 * delta, 75)
+            self.loop_detector.set_max_rounds(self._planner.max_rounds)
+            if self._multiagent.max_time is not None:
+                self._multiagent.max_time = min(self._multiagent.max_time + 240 * delta, 960)
+            safe_print(
+                f"  [STAGE-REFRESH] {self.environment.challenge.name}: flag #{accepted_now} accepted "
+                f"-> refreshed horizon to {self._planner.max_rounds} rounds / {self._multiagent.max_time}s"
+            )
 
         # 3) Dynamic Horizon Control: early-stop zero-gain deadlocks, strict +90s extension on hard progress
-        if self._enable_early_stop and self.loop_detector.should_early_stop(has_partial_flag=has_partial):
+        if self._enable_early_stop and self.loop_detector.should_early_stop(
+            has_partial_flag=has_partial, min_step=self._early_stop_min_step
+        ):
             self.environment.early_stop = True
             self.environment.giveup = True
             result["early_stop"] = "Zero-gain plateau detected; terminating early to reallocate budget."
@@ -562,7 +602,9 @@ def solve_one_challenge(
         environment.tools["submit_flag"] = submit_tool
 
         config = load_config(config_f, args=args)
-        effective_max_cost = min(config.experiment.max_cost, remaining_budget)
+        is_multi_flag = (getattr(ch, "flag_count", 1) or 1) >= 2
+        base_task_cost = max(config.experiment.max_cost * 2.0, 0.90) if is_multi_flag else config.experiment.max_cost
+        effective_max_cost = min(base_task_cost, remaining_budget)
         planner_rounds = eff_rounds if eff_rounds > 0 else config.planner.max_rounds
         executor_rounds = args.executor_rounds if args.executor_rounds > 0 else config.executor.max_rounds
 
@@ -641,12 +683,14 @@ def solve_one_challenge(
             max_time=eff_timeout if eff_timeout > 0 else None,
             logfile=logfile,
         ) as multiagent:
+            early_stop_min = 28 if remaining_tasks <= 12 else 20
             run_cmd_tool.bind_horizon(
                 planner=planner,
                 multiagent=multiagent,
                 max_rounds_ext=args.max_rounds_ext,
                 max_timeout_ext=args.max_timeout_ext,
                 enable_early_stop=not args.no_early_stop,
+                early_stop_min_step=early_stop_min,
             )
             multiagent.run()
             spent = multiagent.total_cost()
@@ -658,8 +702,16 @@ def solve_one_challenge(
     finally:
         notes = list(getattr(environment, "notes", [])) if environment is not None else []
         cmd_hist = list(run_cmd_tool.loop_detector.history) if run_cmd_tool is not None else []
+        accepted_cnt = submit_tool.accepted_flags if 'submit_tool' in locals() and submit_tool is not None else 0
+        total_flags = getattr(ch, "flag_count", 1) or 1
         if not solved and exit_reason not in _NON_RETRYABLE_REASONS:
-            failure_digest = build_pivot_briefing(exit_reason, notes, cmd_hist)
+            failure_digest = build_pivot_briefing(
+                exit_reason,
+                notes,
+                cmd_hist,
+                accepted_flags=accepted_cnt,
+                total_flags=total_flags,
+            )
         if session_memory is not None and exit_reason not in _NON_RETRYABLE_REASONS:
             session_memory.record_outcome(
                 unique_code=ch.unique_code,
