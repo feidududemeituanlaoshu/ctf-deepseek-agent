@@ -1,9 +1,11 @@
-"""Offline read-only knowledge lookup tool backed by compact JSON technique & trap indexes."""
+"""Offline read-only knowledge lookup tool backed by SQLite FTS5 (BM25) + compact JSON indexes."""
 
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import threading
 from pathlib import Path
 
 from ..logging import logger
@@ -11,7 +13,7 @@ from .tool import Tool
 
 
 class SearchKnowledgeTool(Tool):
-    """Lightweight offline keyword search over curated technique cards and pitfall signals."""
+    """Lightweight offline BM25 (SQLite FTS5) + fallback keyword search over curated technique & trap cards."""
 
     NAME = "search_knowledge"
     DESCRIPTION = (
@@ -26,8 +28,11 @@ class SearchKnowledgeTool(Tool):
     REQUIRED_PARAMETERS = {"query"}
     MAX_RESULT_CHARS = 1800
 
+    _lock = threading.Lock()
     _cached_techniques: list[dict] | None = None
     _cached_traps: list[dict] | None = None
+    _fts_conn: sqlite3.Connection | None = None
+    _fts_ready: bool = False
 
     def __init__(self, environment):
         super().__init__()
@@ -39,29 +44,89 @@ class SearchKnowledgeTool(Tool):
         return Path(__file__).resolve().parents[2] / "knowledge"
 
     @classmethod
+    def _build_fts_index(cls, techniques: list[dict]) -> None:
+        """Build an in-memory SQLite FTS5 index for fast BM25 relevance ranking (0 extra deps)."""
+        try:
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.execute(
+                "CREATE VIRTUAL TABLE tech_fts USING fts5("
+                "idx UNINDEXED, name, keywords, domain, tools, signal, steps, "
+                "tokenize='unicode61')"
+            )
+            rows = []
+            for idx, card in enumerate(techniques):
+                rows.append((
+                    idx,
+                    str(card.get("name", "")),
+                    " ".join(str(k) for k in (card.get("keywords") or [])),
+                    str(card.get("domain", "")),
+                    " ".join(str(t) for t in (card.get("tools") or [])),
+                    f"{card.get('signal', '')} {card.get('signal_en', '')}",
+                    " ".join(str(s) for s in (card.get("steps") or [])),
+                ))
+            conn.executemany(
+                "INSERT INTO tech_fts(idx, name, keywords, domain, tools, signal, steps) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            cls._fts_conn = conn
+            cls._fts_ready = True
+        except Exception:
+            cls._fts_conn = None
+            cls._fts_ready = False
+
+    @classmethod
     def _ensure_loaded(cls):
-        if cls._cached_techniques is not None:
-            return
-        kdir = cls._knowledge_dir()
-        tech_path = kdir / "techniques.json"
-        trap_path = kdir / "traps.json"
+        with cls._lock:
+            if cls._cached_techniques is not None:
+                return
+            kdir = cls._knowledge_dir()
+            tech_path = kdir / "techniques.json"
+            trap_path = kdir / "traps.json"
 
-        cls._cached_techniques = []
-        cls._cached_traps = []
+            cls._cached_techniques = []
+            cls._cached_traps = []
 
-        if tech_path.exists():
-            data = json.loads(tech_path.read_text(encoding="utf-8"))
-            cls._cached_techniques = data.get("techniques", []) if isinstance(data, dict) else []
-        if trap_path.exists():
-            data = json.loads(trap_path.read_text(encoding="utf-8"))
-            cls._cached_traps = data.get("signals", []) if isinstance(data, dict) else []
+            if tech_path.exists():
+                data = json.loads(tech_path.read_text(encoding="utf-8"))
+                cls._cached_techniques = data.get("techniques", []) if isinstance(data, dict) else []
+            if trap_path.exists():
+                data = json.loads(trap_path.read_text(encoding="utf-8"))
+                cls._cached_traps = data.get("signals", []) if isinstance(data, dict) else []
+
+            if cls._cached_techniques:
+                cls._build_fts_index(cls._cached_techniques)
 
     @staticmethod
     def _tokenize(text: str) -> list[str]:
         return [t for t in re.split(r"[\s,;/|_\-]+", (text or "").lower()) if len(t) >= 2]
 
-    def _score_technique(self, card: dict, tokens: list[str], raw_q: str) -> int:
-        score = 0
+    def _fts_search(self, tokens: list[str], limit: int) -> list[tuple[float, dict]]:
+        """Query the FTS5 BM25 index with column weights (name > keywords > domain/tools > signal > steps)."""
+        if not self._fts_ready or self._fts_conn is None or not tokens:
+            return []
+        safe_terms = []
+        for tok in tokens[:8]:
+            cleaned = re.sub(r"[^a-z0-9_\u4e00-\u9fff]", "", tok)
+            if len(cleaned) >= 2:
+                safe_terms.append(f'"{cleaned}"')
+        if not safe_terms:
+            return []
+        match_expr = " OR ".join(safe_terms)
+        try:
+            with self._lock:
+                cur = self._fts_conn.execute(
+                    "SELECT idx, bm25(tech_fts, 6.0, 5.0, 3.0, 3.0, 2.0, 1.0) AS rank "
+                    "FROM tech_fts WHERE tech_fts MATCH ? ORDER BY rank ASC LIMIT ?",
+                    (match_expr, limit),
+                )
+                hits = cur.fetchall()
+            # SQLite bm25() returns negative scores (more negative = better match)
+            return [(-float(rank), self._cached_techniques[int(idx)]) for idx, rank in hits]
+        except Exception:
+            return []
+
+    def _score_technique(self, card: dict, tokens: list[str], raw_q: str) -> float:
+        score = 0.0
         name = str(card.get("name", "")).lower()
         domain = str(card.get("domain", "")).lower()
         keywords = " ".join(str(k).lower() for k in (card.get("keywords") or []))
@@ -70,19 +135,19 @@ class SearchKnowledgeTool(Tool):
         steps = " ".join(str(s).lower() for s in (card.get("steps") or []))
 
         if raw_q and (raw_q in name or raw_q in keywords):
-            score += 12
+            score += 12.0
 
         for tok in tokens:
             if tok in name:
-                score += 6
+                score += 6.0
             if tok in keywords:
-                score += 5
+                score += 5.0
             if tok in domain or tok in tools:
-                score += 3
+                score += 3.0
             if tok in signal:
-                score += 2
+                score += 2.0
             if tok in steps:
-                score += 1
+                score += 1.0
         return score
 
     @staticmethod
@@ -110,14 +175,22 @@ class SearchKnowledgeTool(Tool):
         if not tokens:
             return {"error": "Query too short; provide specific keywords."}
 
-        scored = []
+        # Hybrid: SQLite FTS5 BM25 first, blended with substring fallback (handles CJK & partial terms cleanly)
+        fts_hits = self._fts_search(tokens, limit=k * 3)
+        by_id: dict[str, tuple[float, dict]] = {}
+        for bm25_score, card in fts_hits:
+            cid = str(card.get("id", card.get("name", "")))
+            by_id[cid] = (bm25_score, card)
+
         for card in self._cached_techniques or []:
             sc = self._score_technique(card, tokens, raw_q)
             if sc > 0:
-                scored.append((sc, card))
-        scored.sort(key=lambda x: x[0], reverse=True)
+                cid = str(card.get("id", card.get("name", "")))
+                prev_sc = by_id[cid][0] if cid in by_id else 0.0
+                by_id[cid] = (prev_sc + sc * 0.5, card)
 
-        blocks = [self._format_card(card) for _, card in scored[:k]]
+        ranked = sorted(by_id.values(), key=lambda x: x[0], reverse=True)
+        blocks = [self._format_card(card) for _, card in ranked[:k]]
 
         # Also check high-level pitfall signals if any keyword matches
         trap_hits = []
