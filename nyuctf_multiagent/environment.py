@@ -78,8 +78,17 @@ class CTFEnvironment:
 
     def copy_into_container(self, hostpath, filename):
         if self.local_sandbox:
-            rel = str(filename).replace("\\", "/").lstrip("/")
-            dest = (self.workdir / rel) if self.workdir else Path(filename)
+            norm_str = str(filename).replace("\\", "/")
+            if self.workdir:
+                wd_str = str(self.workdir).replace("\\", "/").rstrip("/")
+                if norm_str == wd_str or norm_str.startswith(wd_str + "/"):
+                    dest = Path(norm_str)
+                elif norm_str.startswith("/tmp/"):
+                    dest = Path(norm_str)
+                else:
+                    dest = self.workdir / norm_str.lstrip("/")
+            else:
+                dest = Path(norm_str)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(str(hostpath), str(dest))
             return dest

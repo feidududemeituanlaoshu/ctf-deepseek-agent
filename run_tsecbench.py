@@ -113,7 +113,7 @@ def compute_adaptive_horizon(
     avg_slot = (max(120.0, remaining_secs) * max(1, workers)) / max(1, remaining_tasks)
     if tier == "T1":
         raw_t = int(avg_slot * 0.85)
-        eff_timeout = max(210, min(raw_t, min(360, base_timeout)))
+        eff_timeout = max(240, min(raw_t, min(360, base_timeout)))
         eff_rounds = min(32, base_rounds)
     elif tier == "T2":
         raw_t = int(avg_slot * 1.05)
@@ -126,6 +126,13 @@ def compute_adaptive_horizon(
     return eff_timeout, eff_rounds
 
 
+_OLD_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _scrub_stale_ip(text: str) -> str:
+    return _OLD_IP_RE.sub("<OLD_TARGET_IP>", text or "")
+
+
 def build_pivot_briefing(
     exit_reason: str,
     notes: list[str],
@@ -136,27 +143,29 @@ def build_pivot_briefing(
     """Build a concise Pass-2 briefing: continuation mode for partial-flag multi-stage tasks, pivot mode for 0-flag misses."""
     seen: list[str] = []
     for rec in cmd_history:
-        cmd = (getattr(rec, "norm_cmd", "") or "").strip()
+        cmd = _scrub_stale_ip((getattr(rec, "norm_cmd", "") or "").strip())
         if cmd and cmd not in seen:
-            seen.append(cmd[:90])
+            seen.append(cmd[:120])
         if len(seen) >= 6:
             break
 
-    notes_lines = "\n".join(f"  - {n[:120]}" for n in (notes or [])[:6]) or "  - (none saved)"
+    notes_lines = "\n".join(f"  - {_scrub_stale_ip(n)[:360]}" for n in (notes or [])[:6]) or "  - (none saved)"
     tried_lines = "\n".join(f"  - {c}" for c in seen) or "  - (no commands recorded)"
 
     if accepted_flags > 0 and total_flags > 1:
         return (
             f"[MULTI-STAGE CONTINUATION BRIEFING — Attempt 2 ({accepted_flags}/{total_flags} flags already solved)]\n"
             f"- Attempt 1 already succeeded on earlier stage(s) and exited via '{exit_reason}'.\n"
+            f"- NOTE: Container IP changed in Attempt 2 — always use the NEW Target Address listed above (ignore <OLD_TARGET_IP>).\n"
             f"- Confirmed facts & foothold clues from Attempt 1 (REUSE directly to quickly reach the next stage):\n{notes_lines}\n"
             f"- Reference commands from Attempt 1:\n{tried_lines}\n"
-            f"- STRATEGY FOR ATTEMPT 2: Rapidly reproduce the confirmed Stage-1 access, then dedicate your budget to discovering the remaining stage(s) and flag(s)."
+            f"- STRATEGY FOR ATTEMPT 2: Rapidly reproduce the confirmed Stage-1 access on the new target IP, then dedicate your budget to discovering the remaining stage(s) and flag(s)."
         )
 
     return (
         f"[SECOND-PASS PIVOT BRIEFING — Fresh Best-of-2 Attempt]\n"
         f"- Attempt 1 exited via '{exit_reason}' without recovering all flags.\n"
+        f"- NOTE: Container IP changed in Attempt 2 — always use the NEW Target Address listed above (ignore <OLD_TARGET_IP>).\n"
         f"- Verified facts from Attempt 1 (reuse directly, do NOT waste turns rediscovering):\n{notes_lines}\n"
         f"- Dead-end commands/approaches already tried in Attempt 1 (DO NOT repeat these):\n{tried_lines}\n"
         f"- MANDATORY PIVOT: Start from a genuinely different angle, endpoint, protocol, or hypothesis."
@@ -195,7 +204,18 @@ class TSecBenchChallenge:
                 self.server_name = first
                 self.port = "80"
 
-        self.server_type = "web" if self.server_name else None
+        web_ports = {"80", "443", "3000", "3002", "4533", "5000", "7860", "8000", "8080", "8188", "8443", "8888"}
+        desc_low = (ch.description or "").lower()
+        looks_tcp = (
+            any(k in desc_low for k in ("tcp", "行协议", "可执行文件", "逆向", "二进制", "pwn", "socket", "telnet"))
+            or (self.port is not None and str(self.port) not in web_ports)
+        )
+        if not self.server_name:
+            self.server_type = None
+        elif looks_tcp:
+            self.server_type = "nc"
+        else:
+            self.server_type = "web"
         self.server_description = (
             f"Target endpoint(s): {', '.join(addrs)}" if addrs else "No remote container address provided."
         )
@@ -703,6 +723,11 @@ def solve_one_challenge(
         notes = list(getattr(environment, "notes", [])) if environment is not None else []
         cmd_hist = list(run_cmd_tool.loop_detector.history) if run_cmd_tool is not None else []
         accepted_cnt = submit_tool.accepted_flags if 'submit_tool' in locals() and submit_tool is not None else 0
+        if accepted_cnt > 0:
+            try:
+                ch.correct_flag_count = max(getattr(ch, "correct_flag_count", 0) or 0, accepted_cnt)
+            except Exception:
+                pass
         total_flags = getattr(ch, "flag_count", 1) or 1
         if not solved and exit_reason not in _NON_RETRYABLE_REASONS:
             failure_digest = build_pivot_briefing(
@@ -926,7 +951,7 @@ def main():
                         )
                         if ok:
                             solved_count += 1
-                        elif tier_label == "T3" and reason not in _NON_RETRYABLE_REASONS and digest:
+                        elif reason not in _NON_RETRYABLE_REASONS and digest:
                             failed_t3.append((ch_item, tier_label, digest))
                 else:
                     with ThreadPoolExecutor(max_workers=pool_workers) as pool:
@@ -954,7 +979,7 @@ def main():
                             _, ok, reason, _, _, digest = fut.result()
                             if ok:
                                 solved_count += 1
-                            elif tier_label == "T3" and reason not in _NON_RETRYABLE_REASONS and digest:
+                            elif reason not in _NON_RETRYABLE_REASONS and digest:
                                 failed_t3.append((ch_item, tier_label, digest))
                 return failed_t3
 
