@@ -110,7 +110,15 @@ def compute_adaptive_horizon(
     if tier == "ALL" or base_timeout <= 0:
         return base_timeout, base_rounds
 
-    avg_slot = (max(120.0, remaining_secs) * max(1, workers)) / max(1, remaining_tasks)
+    # If estimated run_budget_secs is exceeded while container is still alive, use balanced tier defaults instead of starving T3
+    if remaining_secs <= 180.0:
+        if tier == "T1":
+            return min(300, base_timeout), min(32, base_rounds)
+        elif tier == "T2":
+            return min(390, base_timeout), min(38, base_rounds)
+        return min(540, base_timeout), base_rounds
+
+    avg_slot = (remaining_secs * max(1, workers)) / max(1, remaining_tasks)
     if tier == "T1":
         raw_t = int(avg_slot * 0.85)
         eff_timeout = max(240, min(raw_t, min(360, base_timeout)))
@@ -121,7 +129,7 @@ def compute_adaptive_horizon(
         eff_rounds = min(38, base_rounds)
     else:  # T3
         raw_t = int(avg_slot * 1.40)
-        eff_timeout = max(270, min(raw_t, min(600, base_timeout)))
+        eff_timeout = max(360, min(raw_t, min(600, base_timeout)))
         eff_rounds = base_rounds
     return eff_timeout, eff_rounds
 
@@ -884,8 +892,8 @@ def main():
     parser.add_argument(
         "--run-budget-secs",
         type=int,
-        default=int(os.getenv("NAIWA_RUN_BUDGET_SECS", "3600")),
-        help="Total wall-clock budget in seconds for adaptive per-task time allocation (default: 3600s)",
+        default=int(os.getenv("NAIWA_RUN_BUDGET_SECS", "10800")),
+        help="Target wall-clock budget in seconds for adaptive pacing (default: 10800s = 3h)",
     )
     parser.add_argument("--planner-rounds", type=int, default=45, help="Max Planner rounds per challenge (default: 45)")
     parser.add_argument("--max-rounds-ext", type=int, default=52, help="Extended max Planner rounds when hard progress is detected (default: 52)")
@@ -1083,7 +1091,6 @@ def main():
                     enable_t3_retry
                     and failed_pass1
                     and (args.total_budget - budget_state["spent"]) > 0.10
-                    and rem_time > 180
                 ):
                     # B-class (promising lead / partial flags) runs strictly BEFORE C-class (dead-end), sorted by remaining score
                     def _pass2_sort_key(item):

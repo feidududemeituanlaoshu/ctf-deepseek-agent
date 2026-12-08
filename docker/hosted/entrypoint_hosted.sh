@@ -9,7 +9,7 @@ exec python -X utf8 run_tsecbench.py \
     --context-window "${NAIWA_CONTEXT_WINDOW:-0}" \
     --concurrency "${NAIWA_CONCURRENCY:-3}" \
     --t3-concurrency "${NAIWA_T3_CONCURRENCY:-2}" \
-    --run-budget-secs "${NAIWA_RUN_BUDGET_SECS:-3600}" \
+    --run-budget-secs "${NAIWA_RUN_BUDGET_SECS:-10800}" \
     --planner-rounds "${NAIWA_PLANNER_ROUNDS:-45}" \
     --max-rounds-ext "${NAIWA_MAX_ROUNDS_EXT:-52}" \
     --task-timeout "${NAIWA_TASK_TIMEOUT:-600}" \
