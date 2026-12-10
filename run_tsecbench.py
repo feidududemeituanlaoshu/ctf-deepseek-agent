@@ -414,6 +414,8 @@ class TSecSubmitFlagTool(Tool):
         if not flag or not isinstance(flag, str):
             return {"error": "Flag not provided!"}
         flag = flag.strip()
+        if not flag or len(flag) > 4096:
+            return {"error": "Flag length must be between 1 and 4096 characters."}
         try:
             res = self.client.submit_flag(self.unique_code, flag)
         except DuplicateSubmit:
@@ -734,6 +736,8 @@ def solve_one_challenge(
     retry_class: str = "",
 ) -> tuple[str, bool, str, float, float, str, str]:
     with budget_lock:
+        if budget_state.get("task_expired"):
+            return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C"
         remaining_budget = args.total_budget - budget_state["spent"]
         if remaining_budget <= 0.001:
             return ch.unique_code, False, "total_budget_reached", 0.0, 0.0, "", "C"
@@ -789,7 +793,9 @@ def solve_one_challenge(
                 safe_print(f"[WAIT]  [{tag}] {ch.unique_code}: 活跃容器槽位已满，等待 6s 后第 {attempt}/6 次重试")
                 time.sleep(6)
             else:
-                safe_print(f"[STOP]  [{tag}] {ch.unique_code}: 任务状态不可启动 ({e})")
+                with budget_lock:
+                    budget_state["task_expired"] = True
+                safe_print(f"[STOP]  [{tag}] {ch.unique_code}: 任务已结束或不可启动 ({e})")
                 return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C"
         except TSecError as e:
             safe_print(f"[SKIP]  [{tag}] {ch.unique_code}: 平台接口错误 ({e})")
@@ -1068,6 +1074,11 @@ def main():
         default=(os.getenv("NAIWA_LOCAL_SANDBOX", "").strip() == "1"),
         help="Run commands directly in local container workdir without nested Docker (auto-enabled in hosted image)",
     )
+    parser.add_argument(
+        "--vpn-check-url",
+        default=os.getenv("NAIWA_VPN_CHECK_URL", ""),
+        help="Optional local-mode VPN health check URL (e.g. http://10.0.100.58); aborts if status != 'ok'",
+    )
     parser.add_argument("--logdir", default="logs_tsecbench", help="Output directory for JSON trajectories")
     parser.add_argument("--keys", default="keys.cfg", help="Optional keys.cfg (falls back to .env)")
     parser.add_argument("-d", "--debug", action="store_true", help="Enable debug output")
@@ -1082,6 +1093,21 @@ def main():
     if not args.base_url or not args.token:
         print("错误：请先在 .env 中设置 BENCHMARK_BASE_URL 和 BENCHMARK_TOKEN，或通过 --base-url / --token 传入。")
         sys.exit(1)
+
+    if args.vpn_check_url and args.vpn_check_url.strip():
+        vpn_url = args.vpn_check_url.strip()
+        try:
+            req_vpn = urllib.request.Request(vpn_url, headers={"User-Agent": "naiwa-vpn-check/1.0"})
+            with urllib.request.urlopen(req_vpn, timeout=5.0) as vresp:
+                vbody = vresp.read(1024).decode("utf-8", errors="ignore")
+                vdata = json.loads(vbody)
+                if vresp.status != 200 or vdata.get("status") != "ok":
+                    raise RuntimeError(f"unexpected response: HTTP {vresp.status} {vbody[:160]}")
+                print(f"[VPN-OK] 靶场 VPN 预检通过: {vpn_url} (client_ip={vdata.get('client_ip', 'unknown')})")
+        except Exception as ve:
+            print(f"[VPN-ERR] 靶场 VPN 预检失败 ({vpn_url}): {ve}")
+            print("请先确认已连接靶场 SSLVPN，且 GET http://10.0.100.58 返回 status=ok 后再重新启动！")
+            sys.exit(2)
 
     config_f = (
         Path(args.config)
@@ -1104,6 +1130,21 @@ def main():
                         f"flags={ch.correct_flag_count}/{ch.flag_count} score={ch.total_score}"
                     )
                 return
+
+            # Clean up any leftover active containers from a previous interrupted run (prevents 409 max active on restart)
+            leftovers = [
+                c for c in challenges
+                if (getattr(c, "container_status", "") or "").lower() in ("available", "pending")
+            ]
+            if leftovers:
+                print(f"[CLEANUP] 检测到 {len(leftovers)} 个遗留活跃容器，正在释放槽位以防 409 冲突...")
+                for lc in leftovers:
+                    try:
+                        client.close_challenge(lc.unique_code)
+                        print(f"  [CLEANUP] 已释放遗留容器: {lc.unique_code}")
+                    except Exception as ce:
+                        print(f"  [CLEANUP] 释放 {lc.unique_code} 失败（忽略）: {ce}")
+                time.sleep(0.5)
 
             pending = [c for c in challenges if not c.is_completed]
             if args.challenge:

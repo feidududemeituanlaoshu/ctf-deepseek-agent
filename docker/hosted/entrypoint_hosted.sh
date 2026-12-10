@@ -18,4 +18,5 @@ exec python -X utf8 run_tsecbench.py \
     --max-cost "${NAIWA_MAX_COST:-1.50}" \
     --total-budget "${NAIWA_TOTAL_BUDGET:-100.0}" \
     --difficulties "${NAIWA_DIFFICULTIES:-}" \
+    --vpn-check-url "${NAIWA_VPN_CHECK_URL:-}" \
     "$@"

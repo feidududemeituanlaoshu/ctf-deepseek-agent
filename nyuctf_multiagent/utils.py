@@ -48,7 +48,15 @@ class APIKeys(dict):
                     self[tag.strip().upper()] = k.strip()
 
     def __getitem__(self, key):
-        return self.get(key, os.getenv(f"{key}_API_KEY", ""))
+        val = self.get(key, os.getenv(f"{key}_API_KEY", ""))
+        if not val and str(key).upper() == "DEEPSEEK":
+            val = (
+                self.get("OPENAI")
+                or os.getenv("OPENAI_API_KEY", "")
+                or os.getenv("LLM_API_KEY", "")
+                or os.getenv("API_KEY", "")
+            )
+        return val.strip() if isinstance(val, str) else val
 
 
 def load_common_options(parser):
