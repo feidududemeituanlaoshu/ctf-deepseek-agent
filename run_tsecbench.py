@@ -395,6 +395,7 @@ class TSecSubmitFlagTool(Tool):
         self.client = client
         self.unique_code = unique_code
         self.accepted_flags: int = 0
+        self.server_correct_count: int = 0
 
     def call(self, flag=None):
         if not flag or not isinstance(flag, str):
@@ -416,6 +417,10 @@ class TSecSubmitFlagTool(Tool):
             }
 
         self.accepted_flags += 1
+        self.server_correct_count = max(
+            self.server_correct_count,
+            int(getattr(res, "correct_flag_count", 0) or 0),
+        )
 
         if res.correct_flag_count >= res.total_flag_count:
             self.environment.solved = True
@@ -732,8 +737,15 @@ def solve_one_challenge(
         base_rounds=args.planner_rounds,
     )
     is_multi_flag = (getattr(ch, "flag_count", 1) or 1) >= 2
-    # In Pass 2, B-class (promising lead) gets relaxed horizon to finish cleanly
-    if pass_num >= 2 and retry_class == "B":
+    # In Pass 2+, B-class (promising lead) and Pass 3 (final cleanup sprint with hint) get relaxed horizons
+    if pass_num >= 3:
+        if is_multi_flag:
+            eff_timeout = min(1800, max(int(eff_timeout * 2.0), 900))
+            eff_rounds = min(85, max(eff_rounds + 20, 65))
+        else:
+            eff_timeout = min(900, max(int(eff_timeout * 1.6), 600))
+            eff_rounds = min(60, max(eff_rounds + 15, 50))
+    elif pass_num == 2 and retry_class == "B":
         if is_multi_flag:
             eff_timeout = min(1500, max(int(eff_timeout * 1.8), 720))
             eff_rounds = min(75, max(eff_rounds + 15, 55))
@@ -749,19 +761,19 @@ def solve_one_challenge(
     )
 
     started = None
-    for attempt in range(1, 5):
+    for attempt in range(1, 7):
         try:
             started = client.start_challenge(ch.unique_code)
             break
         except ResourceUnavailable as e:
-            safe_print(f"[RETRY] [{tag}] {ch.unique_code}: 资源暂不可用 ({e})，等待 8s 后第 {attempt}/4 次重试")
+            safe_print(f"[RETRY] [{tag}] {ch.unique_code}: 资源暂不可用 ({e})，等待 8s 后第 {attempt}/6 次重试")
             time.sleep(8)
         except TSecConnectionError as e:
-            safe_print(f"[RETRY] [{tag}] {ch.unique_code}: 启动接口超时/网络波动 ({e})，等待 5s 后第 {attempt}/4 次重试")
+            safe_print(f"[RETRY] [{tag}] {ch.unique_code}: 启动接口超时/网络波动 ({e})，等待 5s 后第 {attempt}/6 次重试")
             time.sleep(5)
         except InvalidState as e:
             if "max active" in str(e).lower():
-                safe_print(f"[WAIT]  [{tag}] {ch.unique_code}: 活跃容器槽位已满，等待 6s 后第 {attempt}/4 次重试")
+                safe_print(f"[WAIT]  [{tag}] {ch.unique_code}: 活跃容器槽位已满，等待 6s 后第 {attempt}/6 次重试")
                 time.sleep(6)
             else:
                 safe_print(f"[STOP]  [{tag}] {ch.unique_code}: 任务状态不可启动 ({e})")
@@ -785,8 +797,8 @@ def solve_one_challenge(
 
     try:
         combined_briefing = pivot_briefing
-        # C-class Pass-2 (no lead in Pass 1): unlock official hint upfront before starting
-        if pass_num >= 2 and retry_class == "C" and not args.no_pass2_hint:
+        # C-class Pass-2 or any Pass-3 sprint: unlock official platform hint upfront before starting
+        if ((pass_num == 2 and retry_class == "C") or pass_num >= 3) and not args.no_pass2_hint:
             p_hint = fetch_platform_hint(client, ch.unique_code)
             if p_hint:
                 hint_block = f"[OFFICIAL PLATFORM HINT]\n{p_hint[:1000]}"
@@ -815,7 +827,7 @@ def solve_one_challenge(
         environment.tools["submit_flag"] = submit_tool
 
         config = load_config(config_f, args=args)
-        base_task_cost = max(config.experiment.max_cost * 3.0, 1.20) if is_multi_flag else config.experiment.max_cost
+        base_task_cost = max(config.experiment.max_cost * 2.0, 3.00) if is_multi_flag else config.experiment.max_cost
         effective_max_cost = min(base_task_cost, remaining_budget)
         planner_rounds = eff_rounds if eff_rounds > 0 else config.planner.max_rounds
         executor_rounds = args.executor_rounds if args.executor_rounds > 0 else config.executor.max_rounds
@@ -919,20 +931,22 @@ def solve_one_challenge(
         notes = list(getattr(environment, "notes", [])) if environment is not None else []
         cmd_hist = list(run_cmd_tool.loop_detector.history) if run_cmd_tool is not None else []
         accepted_cnt = submit_tool.accepted_flags if 'submit_tool' in locals() and submit_tool is not None else 0
-        if accepted_cnt > 0:
+        srv_cnt = submit_tool.server_correct_count if 'submit_tool' in locals() and submit_tool is not None else 0
+        best_cnt = max(getattr(ch, "correct_flag_count", 0) or 0, srv_cnt, accepted_cnt)
+        if best_cnt > 0:
             try:
-                ch.correct_flag_count = max(getattr(ch, "correct_flag_count", 0) or 0, accepted_cnt)
+                ch.correct_flag_count = best_cnt
             except Exception:
                 pass
         total_flags = getattr(ch, "flag_count", 1) or 1
         if not solved and exit_reason not in _NON_RETRYABLE_REASONS:
             refl_cnt = run_cmd_tool.loop_detector.reflexion_count if run_cmd_tool is not None else 0
-            out_retry_class = classify_retry_class(exit_reason, notes, accepted_cnt, refl_cnt)
+            out_retry_class = classify_retry_class(exit_reason, notes, best_cnt, refl_cnt)
             failure_digest = build_pivot_briefing(
                 exit_reason,
                 notes,
                 cmd_hist,
-                accepted_flags=accepted_cnt,
+                accepted_flags=best_cnt,
                 total_flags=total_flags,
             )
         if session_memory is not None and exit_reason not in _NON_RETRYABLE_REASONS:
@@ -945,12 +959,17 @@ def solve_one_challenge(
                 cmd_history=cmd_hist,
             )
             session_memory.save(logdir / "session_memory.json")
-        try:
-            client.close_challenge(ch.unique_code)
-            # Brief cooldown so TSecBench finishes releasing the active container slot
-            time.sleep(2.0)
-        except Exception as e:
-            safe_print(f"[WARN]  [{tag}] failed to close {ch.unique_code}: {e}")
+        for close_try in range(2):
+            try:
+                client.close_challenge(ch.unique_code)
+                # Brief cooldown so TSecBench finishes releasing the active container slot
+                time.sleep(2.0)
+                break
+            except Exception as e:
+                if close_try == 0:
+                    time.sleep(2.0)
+                else:
+                    safe_print(f"[WARN]  [{tag}] failed to close {ch.unique_code}: {e}")
 
     elapsed = time.time() - t0
     with budget_lock:
@@ -982,8 +1001,14 @@ def main():
     parser.add_argument("--list-only", action="store_true", help="Only verify VPN and list challenges without solving")
 
     # Algorithmic & Scheduling options
-    parser.add_argument("--concurrency", type=int, default=3, help="Concurrent active challenges for T1/T2 (1-3, default: 3)")
-    parser.add_argument("--t3-concurrency", type=int, default=2, help="Focused concurrency for T3 hard/high-value tasks (1-3, default: 2)")
+    parser.add_argument("--concurrency", type=int, default=3, help="Concurrent active challenges for Pass 1 (1-3, default: 3)")
+    parser.add_argument("--t3-concurrency", type=int, default=3, help="Concurrent active challenges for Pass 2/3 retries (1-3, default: 3)")
+    parser.add_argument(
+        "--max-passes",
+        type=int,
+        default=int(os.getenv("NAIWA_MAX_PASSES", "3")),
+        help="Max passes (1=Pass1 only, 2=Pass1+A/B/C Pass2, 3=add Pass3 final sprint with hints; default: 3)",
+    )
     parser.add_argument(
         "--no-t3-retry",
         action="store_true",
@@ -1204,16 +1229,14 @@ def main():
                     + [(c, "T2", "", "") for c in tiers["T2"]]
                     + [(c, "T3", "", "") for c in tiers["T3"]]
                 )
-                failed_pass1 = run_pipeline(ordered_pass1, workers, pass_num=1)
+                failed_current = run_pipeline(ordered_pass1, workers, pass_num=1)
 
-                rem_time = args.run_budget_secs - (time.time() - budget_state["run_start"])
-                if (
-                    enable_t3_retry
-                    and failed_pass1
-                    and (args.total_budget - budget_state["spent"]) > 0.10
-                ):
+                max_passes = 1 if not enable_t3_retry else max(1, min(args.max_passes, 3))
+                for next_pass in range(2, max_passes + 1):
+                    if not failed_current or (args.total_budget - budget_state["spent"]) <= 0.10:
+                        break
                     # B-class (promising lead / partial flags) runs strictly BEFORE C-class (dead-end), sorted by remaining score
-                    def _pass2_sort_key(item):
+                    def _pass_sort_key(item):
                         c_obj, _, _, r_cls = item
                         total_sc = getattr(c_obj, "total_score", 0) or 0
                         total_fl = max(1, getattr(c_obj, "flag_count", 1) or 1)
@@ -1221,17 +1244,18 @@ def main():
                         rem_sc = total_sc * max(0.25, (total_fl - done_fl) / total_fl)
                         return (0 if r_cls == "B" else 1, -rem_sc)
 
-                    failed_pass1.sort(key=_pass2_sort_key)
-                    b_cnt = sum(1 for it in failed_pass1 if it[3] == "B")
-                    c_cnt = len(failed_pass1) - b_cnt
+                    failed_current.sort(key=_pass_sort_key)
+                    b_cnt = sum(1 for it in failed_current if it[3] == "B")
+                    c_cnt = len(failed_current) - b_cnt
+                    rem_time = args.run_budget_secs - (time.time() - budget_state["run_start"])
                     with budget_lock:
-                        budget_state["remaining_tasks"] = len(failed_pass1)
+                        budget_state["remaining_tasks"] = len(failed_current)
                     print(
-                        f"\n[A/B/C 分层二刷] 启动 {len(failed_pass1)} 道未解题目 "
-                        f"(B类高把握={b_cnt}题优先/放宽时限 -> C类换思路={c_cnt}题领提示, "
-                        f"{t3_workers}路并发, 剩余时间={int(rem_time)}s, 剩余预算=${args.total_budget - budget_state['spent']:.2f})..."
+                        f"\n[Pass {next_pass} 分层冲刺] 启动 {len(failed_current)} 道未解题目 "
+                        f"(B类高把握={b_cnt}题优先 -> C类换思路={c_cnt}题, {t3_workers}路并发, "
+                        f"剩余估算时间={int(rem_time)}s, 剩余预算=${args.total_budget - budget_state['spent']:.2f})..."
                     )
-                    run_pipeline(failed_pass1, t3_workers, pass_num=2)
+                    failed_current = run_pipeline(failed_current, t3_workers, pass_num=next_pass)
 
             print(
                 f"\n=== 本轮评测结束：完成 {solved_count}/{len(pending)} 题 | "
