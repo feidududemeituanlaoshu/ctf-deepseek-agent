@@ -247,43 +247,56 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
     if server_type == "web":
         scheme = "https" if port_i == 443 else "http"
         base_url = f"{scheme}://{host}:{port_i}"
-        try:
-            req = urllib.request.Request(base_url + "/", headers={"User-Agent": "Mozilla/5.0"})
-            try:
-                resp = urllib.request.urlopen(req, timeout=2.5)
-                status = resp.status
-                headers = resp.headers
-                body = resp.read(2048).decode("utf-8", errors="ignore")
-            except urllib.error.HTTPError as he:
-                status = he.code
-                headers = he.headers
-                body = he.read(1024).decode("utf-8", errors="ignore")
-            hdr_bits = []
-            for hk in ("Server", "X-Powered-By", "Set-Cookie", "Location", "Content-Type"):
-                hv = headers.get(hk)
-                if hv:
-                    hdr_bits.append(f"{hk}: {hv[:90]}")
-            title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
-            title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
-            snippet = re.sub(r"\s+", " ", body).strip()[:320]
-            lines.append(f"HTTP GET / -> {status}" + (f" | title='{title}'" if title else ""))
-            if hdr_bits:
-                lines.append("Headers: " + " ; ".join(hdr_bits))
-            if snippet:
-                lines.append(f"Body snippet: {snippet}")
-        except Exception:
-            pass
 
-        # Quick robots.txt probe (1.2s)
-        try:
-            req_r = urllib.request.Request(base_url + "/robots.txt", headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req_r, timeout=1.2) as rresp:
-                if rresp.status == 200:
-                    rbody = rresp.read(400).decode("utf-8", errors="ignore").strip()
-                    if rbody and "<html" not in rbody.lower():
-                        lines.append("robots.txt: " + re.sub(r"\s+", " ", rbody)[:220])
-        except Exception:
-            pass
+        def _probe_root():
+            out = []
+            try:
+                req = urllib.request.Request(base_url + "/", headers={"User-Agent": "Mozilla/5.0"})
+                try:
+                    resp = urllib.request.urlopen(req, timeout=2.0)
+                    status, headers = resp.status, resp.headers
+                    body = resp.read(2048).decode("utf-8", errors="ignore")
+                except urllib.error.HTTPError as he:
+                    status, headers = he.code, he.headers
+                    body = he.read(1024).decode("utf-8", errors="ignore")
+                hdr_bits = []
+                for hk in ("Server", "X-Powered-By", "Set-Cookie", "Location", "Content-Type"):
+                    hv = headers.get(hk)
+                    if hv:
+                        hdr_bits.append(f"{hk}: {hv[:90]}")
+                title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+                title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
+                snippet = re.sub(r"\s+", " ", body).strip()[:320]
+                out.append(f"HTTP GET / -> {status}" + (f" | title='{title}'" if title else ""))
+                if hdr_bits:
+                    out.append("Headers: " + " ; ".join(hdr_bits))
+                if snippet:
+                    out.append(f"Body snippet: {snippet}")
+            except Exception:
+                pass
+            return out
+
+        def _probe_extra(path_suffix: str, label: str, max_bytes: int = 360):
+            try:
+                req_e = urllib.request.Request(base_url + path_suffix, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req_e, timeout=1.2) as rresp:
+                    if rresp.status == 200:
+                        rbody = rresp.read(max_bytes).decode("utf-8", errors="ignore").strip()
+                        if rbody and "<html" not in rbody.lower() and "<!doctype" not in rbody.lower():
+                            return f"{label}: " + re.sub(r"\s+", " ", rbody)[:220]
+            except Exception:
+                pass
+            return ""
+
+        # Run GET /, /robots.txt, and /.git/HEAD concurrently (<=2.2s total wall clock)
+        with ThreadPoolExecutor(max_workers=3) as p_pool:
+            f_root = p_pool.submit(_probe_root)
+            f_rob = p_pool.submit(_probe_extra, "/robots.txt", "robots.txt")
+            f_git = p_pool.submit(_probe_extra, "/.git/HEAD", ".git/HEAD (EXPOSED!)")
+            lines.extend(f_root.result())
+            for extra_line in (f_rob.result(), f_git.result()):
+                if extra_line:
+                    lines.append(extra_line)
     elif server_type == "nc":
         try:
             with socket.create_connection((host, port_i), timeout=2.0) as sock:
@@ -962,12 +975,12 @@ def solve_one_challenge(
         for close_try in range(2):
             try:
                 client.close_challenge(ch.unique_code)
-                # Brief cooldown so TSecBench finishes releasing the active container slot
-                time.sleep(2.0)
+                # Minimal 0.5s cooldown (start_challenge 6x retry handles any transient 409)
+                time.sleep(0.5)
                 break
             except Exception as e:
                 if close_try == 0:
-                    time.sleep(2.0)
+                    time.sleep(1.5)
                 else:
                     safe_print(f"[WARN]  [{tag}] failed to close {ch.unique_code}: {e}")
 

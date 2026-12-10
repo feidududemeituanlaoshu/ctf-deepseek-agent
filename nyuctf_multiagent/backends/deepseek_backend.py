@@ -193,7 +193,7 @@ class DeepSeekBackend(OpenAIBackend):
             if m.role == MessageRole.OBSERVATION:
                 msg = {
                     "role": "tool",
-                    "content": json.dumps(m.tool_data.result, ensure_ascii=False),
+                    "content": json.dumps(m.tool_data.result, ensure_ascii=False, sort_keys=True),
                     "tool_call_id": m.tool_data.id,
                 }
             elif m.role == MessageRole.ASSISTANT:

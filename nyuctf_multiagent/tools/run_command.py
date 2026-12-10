@@ -8,6 +8,8 @@ from .tool import Tool, ToolResult
 
 
 _FLAG_HINT_RE = re.compile(r"(?:[a-z0-9_-]{0,12})?(?:flag|ctf)\{[^\r\n\s\}]{4,120}\}", re.IGNORECASE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
 _SENSITIVE_ENV_EXACT = {
     "DEEPSEEK_API_KEY",
     "OPENAI_API_KEY",
@@ -75,7 +77,11 @@ class RunCommandTool(Tool):
         if text is None:
             return None
         try:
-            return text.decode('utf-8', errors='backslashreplace').replace('\r\n', '\n')
+            decoded = text.decode('utf-8', errors='backslashreplace').replace('\r\n', '\n')
+            # Strip ANSI color/cursor noise and collapse excessive blank lines at write-time (preserves KV Cache)
+            decoded = _ANSI_ESCAPE_RE.sub("", decoded)
+            decoded = _MULTI_BLANK_RE.sub("\n\n", decoded)
+            return decoded
         except Exception as e:
             print(f"{type(text)} cannot be decoded, check the text format! \nTrack: {e}")
             return None
