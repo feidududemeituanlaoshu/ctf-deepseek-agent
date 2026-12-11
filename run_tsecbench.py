@@ -875,6 +875,21 @@ def solve_one_challenge(
             config,
         )
 
+        # Direct v4-pro start for Pass-2 C-class (dead-end) or Pass-3 final sprint (full KV Cache from Turn 1)
+        effective_escalate_round = args.escalate_round
+        if (
+            args.escalate_model
+            and args.escalate_model.lower() not in ("none", "off")
+            and hasattr(planner_backend, "escalate_to")
+        ):
+            if (pass_num == 2 and retry_class == "C") or pass_num >= 3:
+                if planner_backend.escalate_to(args.escalate_model):
+                    safe_print(
+                        f"  [PRO-START] [{tag}] {ch.unique_code}: starting directly on {args.escalate_model}"
+                    )
+            elif pass_num == 2 and retry_class == "B":
+                effective_escalate_round = min(args.escalate_round, 12)
+
         # Install auto-flag + loop detector + info-gain plateau + dynamic horizon wrapper on run_command
         flag_pattern = os.getenv(
             "FLAG_REGEX",
@@ -886,7 +901,7 @@ def solve_one_challenge(
             flag_pattern,
             planner_backend=planner_backend,
             escalate_model=args.escalate_model,
-            escalate_round=args.escalate_round,
+            escalate_round=effective_escalate_round,
             session_memory=session_memory,
         )
         environment.tools["run_command"] = run_cmd_tool
@@ -1042,8 +1057,17 @@ def main():
     )
     parser.add_argument("--no-sort", action="store_true", help="Keep platform order instead of 3-tier adaptive scheduling")
     parser.add_argument("--context-window", type=int, default=0, help="Planner sliding window of full observations (default: 0=append-only for max KV Cache hit)")
-    parser.add_argument("--escalate-model", default="none", help="Model to escalate to when stuck ('none' to disable, default: none)")
-    parser.add_argument("--escalate-round", type=int, default=18, help="Step threshold for automatic model escalation (default: 18)")
+    parser.add_argument(
+        "--escalate-model",
+        default=os.getenv("NAIWA_ESCALATE_MODEL", "deepseek-v4-pro"),
+        help="Model to escalate to when stuck or on hard Pass-2/3 retries ('none' to disable, default: deepseek-v4-pro)",
+    )
+    parser.add_argument(
+        "--escalate-round",
+        type=int,
+        default=int(os.getenv("NAIWA_ESCALATE_ROUND", "16")),
+        help="Step threshold for automatic model escalation (default: 16)",
+    )
 
     # Model & Guardrail options
     parser.add_argument("--config", default=None, help="Path to YAML config (default: configs/deepseek/base_planner_executor.yaml)")

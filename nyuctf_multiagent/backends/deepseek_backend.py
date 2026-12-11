@@ -76,17 +76,21 @@ class DeepSeekBackend(OpenAIBackend):
         Backend.__init__(self, role, model, tools, config)
         default_id = model[len(self.PREFIX):] if model.startswith(self.PREFIX) else model
         # Allow competition/hosted gateway override via DEEPSEEK_* or standard OPENAI_* env vars
-        env_override_key = (
-            "DEEPSEEK_REASONER_MODEL"
-            if self.MODELS[model].get("reasoning")
-            else "DEEPSEEK_CHAT_MODEL"
-        )
-        self.api_model = (
-            os.getenv(env_override_key)
-            or os.getenv("OPENAI_MODEL")
-            or os.getenv("MODEL_NAME")
-            or default_id
-        )
+        # Never let a flash/chat OPENAI_MODEL accidentally downgrade an explicit deepseek-v4-pro instance
+        if default_id == "deepseek-v4-pro":
+            self.api_model = os.getenv("DEEPSEEK_PRO_MODEL") or default_id
+        else:
+            env_override_key = (
+                "DEEPSEEK_REASONER_MODEL"
+                if self.MODELS[model].get("reasoning")
+                else "DEEPSEEK_CHAT_MODEL"
+            )
+            self.api_model = (
+                os.getenv(env_override_key)
+                or os.getenv("OPENAI_MODEL")
+                or os.getenv("MODEL_NAME")
+                or default_id
+            )
         base_url = (
             os.getenv("DEEPSEEK_BASE_URL")
             or os.getenv("OPENAI_BASE_URL")
@@ -131,12 +135,18 @@ class DeepSeekBackend(OpenAIBackend):
         if not target_model or target_model.lower() in ("none", "off") or self._escalated:
             return False
         if target_model not in self.MODELS:
-            return False
+            # Support custom gateway model IDs by inheriting deepseek-v4-pro capabilities
+            self.MODELS[target_model] = dict(self.MODELS["deepseek-v4-pro"])
         if self.model == target_model:
             return False
         self.model = target_model
-        self.api_model = (
+        default_target = (
             target_model[len(self.PREFIX):] if target_model.startswith(self.PREFIX) else target_model
+        )
+        self.api_model = (
+            os.getenv("DEEPSEEK_PRO_MODEL") or default_target
+            if default_target == "deepseek-v4-pro"
+            else default_target
         )
         self.in_price = self.MODELS[target_model]["cost_per_input_token"]
         self.out_price = self.MODELS[target_model]["cost_per_output_token"]
