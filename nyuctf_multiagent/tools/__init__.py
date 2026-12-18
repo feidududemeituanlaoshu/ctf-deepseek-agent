@@ -7,10 +7,17 @@ from .editing import CreateFileTool
 from .reversing import DisassembleTool, DecompileTool
 from .knowledge import SearchKnowledgeTool
 from .notes import SaveNoteTool
+from .blackboard_tools import BlackboardTool, SearchTraceTool
+from .jobs import JobTool
+from .interactive_session import InteractiveSessionTool
+from .browser_tool import BrowserTool
+from .dialogue_tool import TargetDialogueTool
+from .source_audit import SourceAuditTool
 
 ALLTOOLS = {RunCommandTool, SubmitFlagTool, GiveupTool, CreateFileTool, GenAutoPromptTool,
             DelegateTool, FinishTaskTool, DisassembleTool, DecompileTool, SearchKnowledgeTool,
-            SaveNoteTool}
+            SaveNoteTool, BlackboardTool, SearchTraceTool, JobTool, InteractiveSessionTool,
+            BrowserTool, TargetDialogueTool, SourceAuditTool}
 # Not needed, defined in config
 # TOOLSETS = {
 #     "default": {RunCommandTool, CreateFileTool, SubmitFlagTool, GiveupTool},

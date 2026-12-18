@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ from tsec_benchmark import (
 )
 
 from nyuctf_multiagent.environment import CTFEnvironment
+from nyuctf_multiagent.blackboard import ChallengeBlackboard
 from nyuctf_multiagent.backends import MODELS, Role
 from nyuctf_multiagent.prompting import PromptManager
 from nyuctf_multiagent.agent import PlannerExecutorSystem, PlannerAgent, ExecutorAgent, AutoPromptAgent
@@ -39,7 +41,13 @@ from nyuctf_multiagent.utils import APIKeys, load_config
 
 
 DIFFICULTY_RANK = {"easy": 0, "medium": 1, "hard": 2, "insane": 3}
-_NON_RETRYABLE_REASONS = {"invalid_state", "platform_error", "start_failed", "total_budget_reached"}
+_NON_RETRYABLE_REASONS = {
+    "invalid_state",
+    "platform_error",
+    "start_failed",
+    "total_budget_reached",
+    "time_budget_reached",
+}
 _PRINT_LOCK = threading.Lock()
 
 
@@ -146,11 +154,20 @@ def classify_retry_class(
     notes: list[str],
     accepted_flags: int = 0,
     reflexion_count: int = 0,
+    blackboard_facts: int = 0,
 ) -> str:
-    """Classify an unsolved Pass-1 task into 'B' (clear lead, high priority) or 'C' (dead-end, lower priority)."""
+    """Classify an unsolved Pass-1 task into 'B' (verified lead / partial flag) or 'C' (dead-end pivot).
+
+    Stricter than V1: 0-flag misses with any reflexion/early-stop or thin notes are classified 'C'
+    so they receive upfront official hints and direct strong-model start on Pass 2.
+    """
     if accepted_flags > 0:
         return "B"
-    if notes and exit_reason != "early_stop" and reflexion_count < 2:
+    if exit_reason in ("early_stop", "giveup"):
+        return "C"
+    if reflexion_count >= 1:
+        return "C"
+    if exit_reason in ("timeout", "planner_rounds") and (len(notes or []) >= 2 or blackboard_facts >= 2):
         return "B"
     return "C"
 
@@ -221,8 +238,67 @@ _PORT_PROTOCOL_HINTS = {
 }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent pre-recon HTTP probes from auto-following cross-origin or out-of-scope redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_PRERECON_SSL_CTX = ssl._create_unverified_context()
+_PRERECON_OPENER = urllib.request.build_opener(
+    _NoRedirectHandler(),
+    urllib.request.HTTPSHandler(context=_PRERECON_SSL_CTX),
+)
+
+
+def _probe_secondary_addr(raw_addr: str) -> str:
+    """Quick <=1.5s read-only probe for secondary target ports (HTTP/HTTPS status or TCP banner)."""
+    cleaned = raw_addr.replace("http://", "").replace("https://", "").split("/", 1)[0]
+    if ":" not in cleaned:
+        return ""
+    host, port_s = cleaned.rsplit(":", 1)
+    try:
+        port_i = int(port_s)
+    except ValueError:
+        return ""
+    http_ports = {80, 443, 3000, 3002, 4533, 5000, 7860, 8000, 8080, 8188, 8443, 8888, 9200}
+    if port_i in http_ports:
+        scheme = "https" if port_i in (443, 8443) else "http"
+        url = f"{scheme}://{host}:{port_i}/"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                resp = _PRERECON_OPENER.open(req, timeout=1.5)
+                status, headers = resp.status, resp.headers
+                body = resp.read(512).decode("utf-8", errors="ignore")
+            except urllib.error.HTTPError as he:
+                status, headers = he.code, he.headers
+                body = he.read(256).decode("utf-8", errors="ignore")
+            srv = headers.get("Server", "")[:40]
+            loc = headers.get("Location", "")[:60]
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+            title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:50] if title_m else ""
+            meta = " ".join(p for p in (f"title='{title}'" if title else "", f"Server={srv}" if srv else "", f"Loc={loc}" if loc else "") if p)
+            return f"Secondary {scheme}://{host}:{port_i}/ -> HTTP {status}" + (f" ({meta})" if meta else "")
+        except Exception:
+            return ""
+    try:
+        with socket.create_connection((host, port_i), timeout=1.5) as sock:
+            sock.settimeout(1.0)
+            try:
+                banner = sock.recv(256).decode("utf-8", errors="backslashreplace").strip()
+            except socket.timeout:
+                banner = ""
+            if banner:
+                return f"Secondary TCP {host}:{port_i} banner: " + re.sub(r"\s+", " ", banner)[:140]
+            return f"Secondary TCP {host}:{port_i} open (no banner)"
+    except Exception:
+        return ""
+
+
 def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
-    """Zero-turn <=3s read-only pre-recon executed before Turn 1 (preserves 100% KV Cache)."""
+    """Zero-turn <=3s read-only pre-recon executed before Turn 1 (preserves 100% KV Cache, no auto-redirect)."""
     if not addrs:
         return ""
 
@@ -245,8 +321,10 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
     except ValueError:
         port_i = 80
 
+    secondary_addrs = addrs[1:4]
+
     if server_type == "web":
-        scheme = "https" if port_i == 443 else "http"
+        scheme = "https" if port_i in (443, 8443) else "http"
         base_url = f"{scheme}://{host}:{port_i}"
 
         def _probe_root():
@@ -254,7 +332,7 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
             try:
                 req = urllib.request.Request(base_url + "/", headers={"User-Agent": "Mozilla/5.0"})
                 try:
-                    resp = urllib.request.urlopen(req, timeout=2.0)
+                    resp = _PRERECON_OPENER.open(req, timeout=2.0)
                     status, headers = resp.status, resp.headers
                     body = resp.read(2048).decode("utf-8", errors="ignore")
                 except urllib.error.HTTPError as he:
@@ -268,7 +346,7 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
                 title_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
                 title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:80] if title_m else ""
                 snippet = re.sub(r"\s+", " ", body).strip()[:320]
-                out.append(f"HTTP GET / -> {status}" + (f" | title='{title}'" if title else ""))
+                out.append(f"HTTP GET {scheme}://{host}:{port_i}/ -> {status}" + (f" | title='{title}'" if title else ""))
                 if hdr_bits:
                     out.append("Headers: " + " ; ".join(hdr_bits))
                 if snippet:
@@ -280,7 +358,7 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
         def _probe_extra(path_suffix: str, label: str, max_bytes: int = 360):
             try:
                 req_e = urllib.request.Request(base_url + path_suffix, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req_e, timeout=1.2) as rresp:
+                with _PRERECON_OPENER.open(req_e, timeout=1.2) as rresp:
                     if rresp.status == 200:
                         rbody = rresp.read(max_bytes).decode("utf-8", errors="ignore").strip()
                         if rbody and "<html" not in rbody.lower() and "<!doctype" not in rbody.lower():
@@ -289,15 +367,20 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
                 pass
             return ""
 
-        # Run GET /, /robots.txt, and /.git/HEAD concurrently (<=2.2s total wall clock)
-        with ThreadPoolExecutor(max_workers=3) as p_pool:
+        # Run GET /, /robots.txt, /.git/HEAD, and up to 3 secondary port probes concurrently (<=2.2s total)
+        with ThreadPoolExecutor(max_workers=min(6, 3 + len(secondary_addrs))) as p_pool:
             f_root = p_pool.submit(_probe_root)
             f_rob = p_pool.submit(_probe_extra, "/robots.txt", "robots.txt")
             f_git = p_pool.submit(_probe_extra, "/.git/HEAD", ".git/HEAD (EXPOSED!)")
+            f_secs = [p_pool.submit(_probe_secondary_addr, sa) for sa in secondary_addrs]
             lines.extend(f_root.result())
             for extra_line in (f_rob.result(), f_git.result()):
                 if extra_line:
                     lines.append(extra_line)
+            for fs in f_secs:
+                sec_line = fs.result()
+                if sec_line:
+                    lines.append(sec_line)
     elif server_type == "nc":
         try:
             with socket.create_connection((host, port_i), timeout=2.0) as sock:
@@ -312,6 +395,11 @@ def run_auto_prerecon(addrs: list[str], server_type: str | None) -> str:
                     lines.append(f"TCP {host}:{port_i} accepted connection (no immediate banner).")
         except Exception:
             pass
+        if secondary_addrs:
+            with ThreadPoolExecutor(max_workers=len(secondary_addrs)) as p_pool:
+                for sec_line in p_pool.map(_probe_secondary_addr, secondary_addrs):
+                    if sec_line:
+                        lines.append(sec_line)
 
     if not lines:
         return ""
@@ -520,6 +608,8 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self._hint_unique_code: str = ""
         self._allow_mid_pass_hint: bool = False
         self._mid_pass_hint_used: bool = False
+        self._chap_min_step: int = 22
+        self._last_chap_step: int = 0
 
     def bind_horizon(
         self,
@@ -532,8 +622,9 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         hint_client=None,
         hint_unique_code: str = "",
         allow_mid_pass_hint: bool = False,
+        chap_min_step: int = 22,
     ):
-        """Attach planner and system handles for dynamic horizon control, early-stopping, and on-demand Pass-2 hints."""
+        """Attach planner and system handles for dynamic horizon control, early-stopping, CHAP, and on-demand Pass-2 hints."""
         self._planner = planner
         self._multiagent = multiagent
         self._max_rounds_ext = max_rounds_ext
@@ -543,6 +634,7 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         self._hint_client = hint_client
         self._hint_unique_code = hint_unique_code
         self._allow_mid_pass_hint = allow_mid_pass_hint
+        self._chap_min_step = chap_min_step
         if planner is not None:
             self.loop_detector.set_max_rounds(getattr(planner, "max_rounds", 36))
 
@@ -551,6 +643,18 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         stdout = result.get("stdout") or ""
         stderr = result.get("stderr") or ""
         combined_output = f"{stdout}\n{stderr}" if stderr else stdout
+
+        # 0) Archive raw command trace into per-challenge SQLite FTS5 blackboard for on-demand search_trace
+        bb = getattr(self.environment, "blackboard", None)
+        if bb is not None and command:
+            bb.record_trace(
+                step_num=len(self.loop_detector.history) + 1,
+                tool_name="run_command",
+                command=command,
+                returncode=result.get("returncode"),
+                stdout=stdout,
+                stderr=stderr,
+            )
 
         # 1) Auto-detect and immediately submit any newly seen flag candidate (stdout + stderr)
         if combined_output and not self.environment.solved:
@@ -662,6 +766,32 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
             if notes:
                 anchor_lines.append("[CONFIRMED NOTES]\n" + "\n".join(f"- {n}" for n in notes[-6:]))
             result["stage_anchor"] = "\n".join(anchor_lines)
+            # On long multi-stage runs, trigger a clean-slate CHAP handoff for the next stage
+            if (
+                self._chap_min_step > 0
+                and steps >= max(16, self._chap_min_step - 4)
+                and (steps - self._last_chap_step) >= 10
+                and hasattr(self.environment, "request_chap_handoff")
+            ):
+                self._last_chap_step = steps
+                self.environment.request_chap_handoff(
+                    reason=f"stage_refresh_flag_{accepted_now}",
+                    next_intent=f"Stage {accepted_now} flag accepted ({accepted_now}/{total_fl}). Reuse confirmed foothold/assets and pursue the next stage flag.",
+                )
+
+        # 2c) Trigger KV-Cache-friendly CHAP handoff when deeply into a long segment and hitting plateau/loop
+        if (
+            self._chap_min_step > 0
+            and reflexion in (REFLEXION_MESSAGE, PLATEAU_MESSAGE)
+            and steps >= self._chap_min_step
+            and (steps - self._last_chap_step) >= 12
+            and hasattr(self.environment, "request_chap_handoff")
+        ):
+            self._last_chap_step = steps
+            self.environment.request_chap_handoff(
+                reason=f"plateau_step_{steps}",
+                next_intent="Previous segment hit a plateau. Drop dead-end hypotheses listed in Coverage Ledger and attack a genuinely new surface.",
+            )
 
         # 3) Dynamic Horizon Control: early-stop zero-gain deadlocks, strict +90s extension on hard progress
         if self._enable_early_stop and self.loop_detector.should_early_stop(
@@ -720,6 +850,27 @@ class TSecAutoFlagRunCommandTool(RunCommandTool):
         return result
 
 
+def _save_checkpoint(path: Path, state: dict) -> None:
+    """Atomically persist run checkpoint so interrupted 80h runs can resume cleanly."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _load_checkpoint(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def solve_one_challenge(
     client: TSecBenchmark,
     ch,
@@ -735,15 +886,63 @@ def solve_one_challenge(
     session_memory: SessionMemory | None = None,
     workers: int = 3,
     retry_class: str = "",
-) -> tuple[str, bool, str, float, float, str, str]:
+    multiflag_sem: threading.Semaphore | None = None,
+) -> tuple[str, bool, str, float, float, str, str, bool]:
+    is_multi_flag = (getattr(ch, "flag_count", 1) or 1) >= 2
+    sem_acquired = False
+    if is_multi_flag and multiflag_sem is not None:
+        multiflag_sem.acquire()
+        sem_acquired = True
+
+    try:
+        return _solve_one_challenge_inner(
+            client=client,
+            ch=ch,
+            args=args,
+            keys=keys,
+            config_f=config_f,
+            logdir=logdir,
+            budget_state=budget_state,
+            budget_lock=budget_lock,
+            tier=tier,
+            pass_num=pass_num,
+            pivot_briefing=pivot_briefing,
+            session_memory=session_memory,
+            workers=workers,
+            retry_class=retry_class,
+        )
+    finally:
+        if sem_acquired and multiflag_sem is not None:
+            multiflag_sem.release()
+
+
+def _solve_one_challenge_inner(
+    client: TSecBenchmark,
+    ch,
+    args,
+    keys: APIKeys,
+    config_f: Path,
+    logdir: Path,
+    budget_state: dict,
+    budget_lock: threading.Lock,
+    tier: str = "T2",
+    pass_num: int = 1,
+    pivot_briefing: str = "",
+    session_memory: SessionMemory | None = None,
+    workers: int = 3,
+    retry_class: str = "",
+) -> tuple[str, bool, str, float, float, str, str, bool]:
     with budget_lock:
         if budget_state.get("task_expired"):
-            return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C"
+            return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C", False
         remaining_budget = args.total_budget - budget_state["spent"]
         if remaining_budget <= 0.001:
-            return ch.unique_code, False, "total_budget_reached", 0.0, 0.0, "", "C"
+            return ch.unique_code, False, "total_budget_reached", 0.0, 0.0, "", "C", False
         elapsed_run = time.time() - budget_state.get("run_start", time.time())
-        remaining_secs = max(120.0, args.run_budget_secs - elapsed_run)
+        raw_remaining_secs = args.run_budget_secs - elapsed_run
+        if args.run_budget_secs > 0 and raw_remaining_secs <= 45.0:
+            return ch.unique_code, False, "time_budget_reached", 0.0, 0.0, "", "C", False
+        remaining_secs = max(60.0, raw_remaining_secs)
         remaining_tasks = max(1, budget_state.get("remaining_tasks", 1))
 
     eff_timeout, eff_rounds = compute_adaptive_horizon(
@@ -771,6 +970,10 @@ def solve_one_challenge(
             eff_timeout = min(720, max(int(eff_timeout * 1.5), 480))
             eff_rounds = min(55, max(eff_rounds + 10, 45))
 
+    # Strict wall-clock alignment: never let a single task exceed remaining run budget
+    if args.run_budget_secs > 0 and eff_timeout > 0:
+        eff_timeout = min(eff_timeout, max(60, int(raw_remaining_secs - 30)))
+
     tag = f"{tier}/P{pass_num}" + (f"/{retry_class}" if retry_class else "")
     safe_print(
         f"[START] [{tag}] {ch.unique_code} (score={ch.total_score}, level={ch.level}, "
@@ -797,23 +1000,30 @@ def solve_one_challenge(
                 with budget_lock:
                     budget_state["task_expired"] = True
                 safe_print(f"[STOP]  [{tag}] {ch.unique_code}: 任务已结束或不可启动 ({e})")
-                return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C"
+                return ch.unique_code, False, "invalid_state", 0.0, 0.0, "", "C", False
         except TSecError as e:
             safe_print(f"[SKIP]  [{tag}] {ch.unique_code}: 平台接口错误 ({e})")
-            return ch.unique_code, False, "platform_error", 0.0, 0.0, "", "C"
+            return ch.unique_code, False, "platform_error", 0.0, 0.0, "", "C", False
 
     if started is None:
         safe_print(f"[SKIP]  [{tag}] {ch.unique_code}: 多次重试仍无法启动容器，跳过本题")
-        return ch.unique_code, False, "start_failed", 0.0, 0.0, "", "C"
+        return ch.unique_code, False, "start_failed", 0.0, 0.0, "", "C", False
 
     spent = 0.0
     solved = False
     exit_reason = "unknown"
     failure_digest = ""
     out_retry_class = "C"
+    had_progress = False
     t0 = time.time()
     environment = None
     run_cmd_tool = None
+    planner_backend = None
+    bb_db_path = logdir / "blackboards" / f"{ch.unique_code}.db"
+    blackboard = ChallengeBlackboard(challenge_code=ch.unique_code, db_path=bb_db_path)
+    blackboard.pass_num = pass_num
+    pre_bb_counts = blackboard.counts()
+    pre_flags = getattr(ch, "correct_flag_count", 0) or 0
 
     try:
         combined_briefing = pivot_briefing
@@ -842,6 +1052,7 @@ def solve_one_challenge(
             args.container_image,
             args.container_network,
             local_sandbox=args.local_sandbox,
+            blackboard=blackboard,
         )
         submit_tool = TSecSubmitFlagTool(environment, client, ch.unique_code)
         environment.tools["submit_flag"] = submit_tool
@@ -954,6 +1165,7 @@ def solve_one_challenge(
                 hint_client=client if allow_mid_hint else None,
                 hint_unique_code=ch.unique_code if allow_mid_hint else "",
                 allow_mid_pass_hint=allow_mid_hint,
+                chap_min_step=args.chap_min_step,
             )
             multiagent.run()
             spent = multiagent.total_cost()
@@ -974,16 +1186,38 @@ def solve_one_challenge(
             except Exception:
                 pass
         total_flags = getattr(ch, "flag_count", 1) or 1
+        post_bb_counts = blackboard.counts()
+        bb_facts = post_bb_counts["assets"] + post_bb_counts["nodes"]
+        had_progress = (
+            solved
+            or best_cnt > pre_flags
+            or (bb_facts > (pre_bb_counts["assets"] + pre_bb_counts["nodes"]))
+        )
         if not solved and exit_reason not in _NON_RETRYABLE_REASONS:
             refl_cnt = run_cmd_tool.loop_detector.reflexion_count if run_cmd_tool is not None else 0
-            out_retry_class = classify_retry_class(exit_reason, notes, best_cnt, refl_cnt)
-            failure_digest = build_pivot_briefing(
+            out_retry_class = classify_retry_class(
                 exit_reason,
                 notes,
-                cmd_hist,
-                accepted_flags=best_cnt,
-                total_flags=total_flags,
+                best_cnt,
+                refl_cnt,
+                blackboard_facts=bb_facts,
             )
+            if bb_facts > 0 or post_bb_counts["coverage"] > 0:
+                failure_digest = blackboard.build_chap_handoff(
+                    reason=f"pass_{pass_num}_{exit_reason}",
+                    notes=notes,
+                    accepted_flags=best_cnt,
+                    total_flags=total_flags,
+                    cross_pass=True,
+                )
+            else:
+                failure_digest = build_pivot_briefing(
+                    exit_reason,
+                    notes,
+                    cmd_hist,
+                    accepted_flags=best_cnt,
+                    total_flags=total_flags,
+                )
         if session_memory is not None and exit_reason not in _NON_RETRYABLE_REASONS:
             session_memory.record_outcome(
                 unique_code=ch.unique_code,
@@ -994,6 +1228,7 @@ def solve_one_challenge(
                 cmd_history=cmd_hist,
             )
             session_memory.save(logdir / "session_memory.json")
+        blackboard.close()
         for close_try in range(2):
             try:
                 client.close_challenge(ch.unique_code)
@@ -1007,17 +1242,23 @@ def solve_one_challenge(
                     safe_print(f"[WARN]  [{tag}] failed to close {ch.unique_code}: {e}")
 
     elapsed = time.time() - t0
+    p_metrics = planner_backend.get_metrics() if (planner_backend is not None and hasattr(planner_backend, "get_metrics")) else {}
     with budget_lock:
         budget_state["spent"] += spent
         budget_state["remaining_tasks"] = max(0, budget_state.get("remaining_tasks", 1) - 1)
+        budget_state["prompt_tokens"] = budget_state.get("prompt_tokens", 0) + int(p_metrics.get("prompt_tokens", 0))
+        budget_state["completion_tokens"] = budget_state.get("completion_tokens", 0) + int(p_metrics.get("completion_tokens", 0))
+        budget_state["cache_hit_tokens"] = budget_state.get("cache_hit_tokens", 0) + int(p_metrics.get("cache_hit_tokens", 0))
+        budget_state["multi_tool_turns"] = budget_state.get("multi_tool_turns", 0) + int(p_metrics.get("multi_tool_turns", 0))
         cum_spent = budget_state["spent"]
 
+    cache_pct = f" kv={p_metrics['cache_hit_rate']*100:.1f}%" if p_metrics.get("prompt_tokens") else ""
     status_tag = "SOLVED" if solved else "MISS  "
     safe_print(
         f"[{status_tag}] [{tag}] {ch.unique_code:<10} reason={exit_reason:<14} "
-        f"time={elapsed:5.1f}s cost=${spent:.4f} (total=${cum_spent:.4f}/${args.total_budget:.2f})"
+        f"time={elapsed:5.1f}s cost=${spent:.4f}{cache_pct} (total=${cum_spent:.4f}/${args.total_budget:.2f})"
     )
-    return ch.unique_code, solved, exit_reason, elapsed, spent, failure_digest, out_retry_class
+    return ch.unique_code, solved, exit_reason, elapsed, spent, failure_digest, out_retry_class, had_progress
 
 
 def main():
@@ -1066,8 +1307,25 @@ def main():
     parser.add_argument(
         "--escalate-round",
         type=int,
-        default=int(os.getenv("NAIWA_ESCALATE_ROUND", "16")),
-        help="Step threshold for automatic model escalation (default: 16)",
+        default=int(os.getenv("NAIWA_ESCALATE_ROUND", "12")),
+        help="Step threshold for automatic model escalation (default: 12)",
+    )
+    parser.add_argument(
+        "--chap-min-step",
+        type=int,
+        default=int(os.getenv("NAIWA_CHAP_MIN_STEP", "22")),
+        help="Min command step before triggering clean-slate CHAP handoff on plateau/stage-refresh (0=disable, default: 22)",
+    )
+    parser.add_argument(
+        "--max-multiflag-concurrency",
+        type=int,
+        default=int(os.getenv("NAIWA_MAX_MULTIFLAG_CONCURRENCY", "1")),
+        help="Max concurrent multi-flag/multi-stage tasks to prevent head-of-line blocking (default: 1)",
+    )
+    parser.add_argument(
+        "--resume",
+        default="",
+        help="Path to a previous logdir containing checkpoint.json to resume an interrupted run",
     )
 
     # Model & Guardrail options
@@ -1140,7 +1398,19 @@ def main():
         else Path(__file__).resolve().parent / "configs" / "deepseek" / "base_planner_executor.yaml"
     )
     keys = APIKeys(args.keys)
-    logdir = Path(args.logdir) / time.strftime("%Y%m%d_%H%M%S")
+    resume_state = {}
+    if args.resume and args.resume.strip():
+        logdir = Path(args.resume.strip())
+        resume_state = _load_checkpoint(logdir / "checkpoint.json")
+        if resume_state:
+            print(
+                f"[RESUME] 已加载断点 {logdir / 'checkpoint.json'}: "
+                f"历史累计花费=${float(resume_state.get('spent', 0.0)):.4f}, "
+                f"已记录题目={len(resume_state.get('challenges', {}))}"
+            )
+    else:
+        logdir = Path(args.logdir) / time.strftime("%Y%m%d_%H%M%S")
+    checkpoint_path = logdir / "checkpoint.json"
 
     try:
         with TSecBenchmark(base_url=args.base_url.strip(), token=args.token.strip()) as client:
@@ -1216,22 +1486,61 @@ def main():
             print(f"本次计划运行 {len(pending)} 道未完成题目，日志目录：{logdir}")
 
             budget_state = {
-                "spent": 0.0,
+                "spent": float(resume_state.get("spent", 0.0)),
                 "run_start": time.time(),
                 "remaining_tasks": len(pending),
+                "prompt_tokens": int(resume_state.get("prompt_tokens", 0)),
+                "completion_tokens": int(resume_state.get("completion_tokens", 0)),
+                "cache_hit_tokens": int(resume_state.get("cache_hit_tokens", 0)),
+                "multi_tool_turns": int(resume_state.get("multi_tool_turns", 0)),
+            }
+            checkpoint_challenges: dict = dict(resume_state.get("challenges") or {})
+            zero_progress_passes: dict[str, int] = {
+                k: int(v.get("zero_progress_passes", 0))
+                for k, v in checkpoint_challenges.items()
+                if isinstance(v, dict)
             }
             budget_lock = threading.Lock()
             session_memory = SessionMemory()
+            if (logdir / "session_memory.json").exists():
+                session_memory.load(logdir / "session_memory.json")
             solved_count = 0
             t3_workers = max(1, min(workers, args.t3_concurrency))
             enable_t3_retry = not args.no_t3_retry
+            multiflag_sem = threading.Semaphore(max(1, min(workers, args.max_multiflag_concurrency)))
+
+            def _record_checkpoint(code: str, ok: bool, reason: str, r_cls: str, had_prog: bool, pass_n: int):
+                with budget_lock:
+                    if not ok and not had_prog:
+                        zero_progress_passes[code] = zero_progress_passes.get(code, 0) + 1
+                    elif had_prog:
+                        zero_progress_passes[code] = 0
+                    checkpoint_challenges[code] = {
+                        "solved": ok,
+                        "last_reason": reason,
+                        "retry_class": r_cls,
+                        "last_pass": pass_n,
+                        "zero_progress_passes": zero_progress_passes.get(code, 0),
+                    }
+                    _save_checkpoint(
+                        checkpoint_path,
+                        {
+                            "updated_at": time.time(),
+                            "spent": budget_state["spent"],
+                            "prompt_tokens": budget_state["prompt_tokens"],
+                            "completion_tokens": budget_state["completion_tokens"],
+                            "cache_hit_tokens": budget_state["cache_hit_tokens"],
+                            "multi_tool_turns": budget_state["multi_tool_turns"],
+                            "challenges": checkpoint_challenges,
+                        },
+                    )
 
             def run_pipeline(
                 queue_items: list[tuple],
                 pool_workers: int,
                 pass_num: int = 1,
             ) -> list[tuple]:
-                """Barrier-free continuous worker pool: zero idle slots across T1->T2->T3 transitions."""
+                """Barrier-free continuous worker pool with multi-flag concurrency cap & atomic checkpointing."""
                 nonlocal solved_count
                 failed_retryable: list[tuple] = []
                 if not queue_items:
@@ -1242,7 +1551,7 @@ def main():
                         if budget_state["spent"] >= args.total_budget:
                             print(f"[总预算熔断] 已达到上限 ${args.total_budget:.2f}，安全停止后续题目。")
                             break
-                        _, ok, reason, _, _, digest, next_r_cls = solve_one_challenge(
+                        code, ok, reason, _, _, digest, next_r_cls, had_prog = solve_one_challenge(
                             client,
                             ch_item,
                             args,
@@ -1257,7 +1566,9 @@ def main():
                             session_memory=session_memory,
                             workers=pool_workers,
                             retry_class=r_cls,
+                            multiflag_sem=multiflag_sem,
                         )
+                        _record_checkpoint(code, ok, reason, next_r_cls, had_prog, pass_num)
                         if ok:
                             solved_count += 1
                         elif reason not in _NON_RETRYABLE_REASONS and digest:
@@ -1281,12 +1592,14 @@ def main():
                                 session_memory,
                                 pool_workers,
                                 r_cls,
+                                multiflag_sem,
                             ): (ch_item, tier_label)
                             for ch_item, tier_label, briefing, r_cls in queue_items
                         }
                         for fut in as_completed(fut_to_meta):
                             ch_item, tier_label = fut_to_meta[fut]
-                            _, ok, reason, _, _, digest, next_r_cls = fut.result()
+                            code, ok, reason, _, _, digest, next_r_cls, had_prog = fut.result()
+                            _record_checkpoint(code, ok, reason, next_r_cls, had_prog, pass_num)
                             if ok:
                                 solved_count += 1
                             elif reason not in _NON_RETRYABLE_REASONS and digest:
@@ -1298,9 +1611,9 @@ def main():
             else:
                 tiers = classify_challenges_into_tiers(pending)
                 print(
-                    f"[三级流水线调度] 无屏障 {workers}路连续并发 | "
+                    f"[三级流水线调度] 无屏障 {workers}路连续并发 (多Flag限流={args.max_multiflag_concurrency}路) | "
                     f"T1(快速)={len(tiers['T1'])}题 -> T2(标准)={len(tiers['T2'])}题 -> T3(高分)={len(tiers['T3'])}题 | "
-                    f"自适应总时长={args.run_budget_secs}s | 跨题记忆库=开 | "
+                    f"自适应总时长={args.run_budget_secs}s | CHAP阈值={args.chap_min_step}步 | "
                     f"A/B/C二刷={'开' if enable_t3_retry else '关'} | 二刷提示={'开' if not args.no_pass2_hint else '关'}"
                 )
                 ordered_pass1 = (
@@ -1312,21 +1625,28 @@ def main():
 
                 max_passes = 1 if not enable_t3_retry else max(1, min(args.max_passes, 3))
                 for next_pass in range(2, max_passes + 1):
-                    if not failed_current or (args.total_budget - budget_state["spent"]) <= 0.10:
+                    rem_time = args.run_budget_secs - (time.time() - budget_state["run_start"])
+                    if (
+                        not failed_current
+                        or (args.total_budget - budget_state["spent"]) <= 0.10
+                        or (args.run_budget_secs > 0 and rem_time <= 90.0)
+                    ):
                         break
-                    # B-class (promising lead / partial flags) runs strictly BEFORE C-class (dead-end), sorted by remaining score
+                    # B-class (promising lead / partial flags) runs strictly BEFORE C-class;
+                    # Dead-end tasks with >=2 zero-progress passes are demoted to the tail.
                     def _pass_sort_key(item):
                         c_obj, _, _, r_cls = item
+                        code_i = getattr(c_obj, "unique_code", "")
+                        dead_demote = 1 if zero_progress_passes.get(code_i, 0) >= 2 else 0
                         total_sc = getattr(c_obj, "total_score", 0) or 0
                         total_fl = max(1, getattr(c_obj, "flag_count", 1) or 1)
                         done_fl = getattr(c_obj, "correct_flag_count", 0) or 0
                         rem_sc = total_sc * max(0.25, (total_fl - done_fl) / total_fl)
-                        return (0 if r_cls == "B" else 1, -rem_sc)
+                        return (dead_demote, 0 if r_cls == "B" else 1, -rem_sc)
 
                     failed_current.sort(key=_pass_sort_key)
                     b_cnt = sum(1 for it in failed_current if it[3] == "B")
                     c_cnt = len(failed_current) - b_cnt
-                    rem_time = args.run_budget_secs - (time.time() - budget_state["run_start"])
                     with budget_lock:
                         budget_state["remaining_tasks"] = len(failed_current)
                     print(
@@ -1336,9 +1656,15 @@ def main():
                     )
                     failed_current = run_pipeline(failed_current, t3_workers, pass_num=next_pass)
 
+            tot_pt = budget_state["prompt_tokens"]
+            tot_ct = budget_state["completion_tokens"]
+            tot_ch = budget_state["cache_hit_tokens"]
+            kv_pct = (tot_ch / tot_pt * 100.0) if tot_pt > 0 else 0.0
             print(
                 f"\n=== 本轮评测结束：完成 {solved_count}/{len(pending)} 题 | "
-                f"累计花费 ${budget_state['spent']:.4f} | 日志：{logdir} ==="
+                f"累计花费 ${budget_state['spent']:.4f} | "
+                f"Tokens(in={tot_pt}, out={tot_ct}, cache_hit={tot_ch}, KV={kv_pct:.1f}%) | "
+                f"并行Tool轮次={budget_state['multi_tool_turns']} | 日志：{logdir} ==="
             )
     except VpnCheckError as e:
         print(f"[VPN 预检失败] {e}\n请先连接 TSecBench 下发的 SSLVPN 配置，再重新运行。")

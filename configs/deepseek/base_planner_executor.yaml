@@ -14,6 +14,13 @@ planner:
     - create_file
     - search_knowledge
     - save_note
+    - blackboard
+    - search_trace
+    - job
+    - interactive_session
+    - browser
+    - target_dialogue
+    - source_audit
     - submit_flag
     - delegate
 executor:

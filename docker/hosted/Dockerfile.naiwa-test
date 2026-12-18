@@ -31,10 +31,17 @@ RUN pip install --retries 5 --upgrade pip && \
     paramiko pymysql psycopg2-binary pymongo redis ldap3 lxml && \
     pip uninstall -y pathlib || true
 
-# Separate slim layer for tshark so cached base apt/pip layers are preserved
+# Separate slim layer for tshark, ripgrep, and tmux so cached base apt/pip layers are preserved
 RUN apt-get update -o Acquire::Retries=5 && \
-    apt-get install -y --no-install-recommends -o Acquire::Retries=5 tshark && \
+    apt-get install -y --no-install-recommends -o Acquire::Retries=5 tshark ripgrep tmux && \
     rm -rf /var/lib/apt/lists/*
+
+# Optional headless Chromium + Playwright layer (enable via --build-arg INSTALL_BROWSER=1 when size budget allows)
+ARG INSTALL_BROWSER=0
+RUN if [ "$INSTALL_BROWSER" = "1" ]; then \
+        pip install --retries 5 playwright && \
+        playwright install --with-deps chromium; \
+    fi
 
 # Copy naiwa agent codebase and compact offline knowledge base + seed memory
 COPY nyuctf_multiagent ./nyuctf_multiagent

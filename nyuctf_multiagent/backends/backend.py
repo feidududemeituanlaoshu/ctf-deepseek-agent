@@ -15,7 +15,18 @@ class BackendResponse:
     content: str=None
     error: str=None
     tool_call: object=None
+    tool_calls: list=None
     cost: float=0
+    prompt_tokens: int=0
+    completion_tokens: int=0
+    cache_hit_tokens: int=0
+
+    def get_tool_calls(self) -> list:
+        if self.tool_calls:
+            return list(self.tool_calls)
+        if self.tool_call is not None:
+            return [self.tool_call]
+        return []
 
     def __str__(self):
         return (f"content='{self.content}'" if self.content else "") + \

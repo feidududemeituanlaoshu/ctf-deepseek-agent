@@ -268,4 +268,5 @@ class LoopDetector:
 
     @property
     def should_escalate(self) -> bool:
-        return self.reflexion_count >= 2
+        steps = len(self.history)
+        return self.reflexion_count >= 2 or (self.reflexion_count >= 1 and steps >= 8)

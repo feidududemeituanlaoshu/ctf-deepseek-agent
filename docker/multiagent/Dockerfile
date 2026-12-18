@@ -6,7 +6,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN dpkg --add-architecture i386 && \
     apt-get update -o Acquire::Retries=5 && \
     apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
-    ca-certificates sudo curl wget netcat-openbsd jq vim unzip zip p7zip-full file \
+    ca-certificates curl wget netcat-openbsd jq vim unzip zip p7zip-full file \
     build-essential pkg-config gdb gdbserver patchelf upx-ucl \
     python3 python-is-python3 python3-dev python3-pip python3-venv \
     libssl-dev libffi-dev libgmp-dev libmpfr-dev libmpc-dev \
@@ -16,7 +16,7 @@ RUN dpkg --add-architecture i386 && \
     && rm -rf /var/lib/apt/lists/*
 
 # Layer 2: Multi-category CTF CLI tools
-RUN echo "wireshark-common wireshark-common/install-setuid boolean true" | debconf-set-selections && \
+RUN echo "wireshark-common wireshark-common/install-setuid boolean false" | debconf-set-selections && \
     apt-get update -o Acquire::Retries=5 && \
     apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
     bsdmainutils binwalk exiftool foremost steghide fcrackzip tshark \
@@ -54,15 +54,13 @@ RUN pip install --no-cache-dir --retries 5 --upgrade pip && \
     pwntools gmpy2 angr chepy pycryptodome sympy z3-solver \
     requests beautifulsoup4 flask-unsign pyjwt scapy pillow ropper
 
-# Create non-root user ctfplayer with passwordless sudo
+# Create unprivileged non-root user (no passwordless sudo)
 ARG HOST_UID=1000
-ARG USERNAME=ctfplayer
+ARG USERNAME=naiwa
 ARG USER_UID=$HOST_UID
 ARG USER_GID=$USER_UID
 RUN groupadd --gid $USER_GID $USERNAME && \
-    useradd --uid $USER_UID --gid $USER_GID -m -s /bin/bash $USERNAME && \
-    echo "$USERNAME ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/$USERNAME && \
-    chmod 0440 /etc/sudoers.d/$USERNAME
+    useradd --uid $USER_UID --gid $USER_GID -m -s /bin/bash $USERNAME
 
 USER $USERNAME
 WORKDIR /home/$USERNAME
@@ -70,4 +68,4 @@ RUN mkdir -p ctf_files
 
 COPY --chown=$USERNAME:$USERNAME entrypoint.sh /home/$USERNAME/.entrypoint.sh
 RUN sed -i 's/\r$//' /home/$USERNAME/.entrypoint.sh && chmod +x /home/$USERNAME/.entrypoint.sh
-CMD ["bash", "/home/ctfplayer/.entrypoint.sh"]
+CMD ["bash", "/home/naiwa/.entrypoint.sh"]

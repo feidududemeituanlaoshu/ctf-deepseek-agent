@@ -81,7 +81,9 @@ class BaseAgent:
         logger.assistant_thought(message)
         self.check_flag_in_response(message)
         if tool_call is not None:
-            self.check_flag_in_response(tool_call.arguments)
+            calls = tool_call if isinstance(tool_call, list) else [tool_call]
+            for tc in calls:
+                self.check_flag_in_response(tc.arguments)
 
     def add_observation_message(self, tool_result):
         self.conversation.append_observation(tool_data=tool_result)
@@ -176,32 +178,33 @@ class SingleAgent(BaseAgent):
         return cost
 
     def run_one_round(self):
-        response = self.backend.send(self.conversation.messages) 
+        response = self._send_with_retry(max_retries=1)
         if response.error is not None:
             raise AgentError(response.error)
 
         self.current_cost += response.cost
-        self.add_assistant_message(response.content, response.tool_call)
+        calls = response.get_tool_calls() if hasattr(response, "get_tool_calls") else ([response.tool_call] if response.tool_call else [])
+        tool_payload = calls if len(calls) > 1 else (calls[0] if calls else None)
+        self.add_assistant_message(response.content, tool_payload)
 
-        if not response.tool_call:
+        if not calls:
             self.add_user_message(self.prompter.get("continue"))
             return
 
-        parsed, parsed_call = self.backend.parse_tool_arguments(response.tool_call)
-        if not parsed:
-            # Print unparsed tool_call
-            logger.assistant_action(response.tool_call.format())
-            # Contains the ToolResult with error
-            self.print_result(parsed_call)
-            self.add_observation_message(parsed_call)
-            return
+        for raw_call in calls:
+            parsed, parsed_call = self.backend.parse_tool_arguments(raw_call)
+            if not parsed:
+                logger.assistant_action(raw_call.format())
+                self.print_result(parsed_call)
+                self.add_observation_message(parsed_call)
+                continue
 
-        # Print parsed tool_call
-        self.print_parsed_call(parsed_call)
-
-        tool_result = self.environment.run_tool(parsed_call)
-        self.print_result(tool_result)
-        self.add_observation_message(tool_result)
+            self.print_parsed_call(parsed_call)
+            tool_result = self.environment.run_tool(parsed_call)
+            self.print_result(tool_result)
+            self.add_observation_message(tool_result)
+            if self.environment.solved or self.environment.giveup:
+                break
 
     def run_autoprompter(self):
         """Run the autoprompter to set the autoprompt for single agent"""
@@ -323,38 +326,46 @@ class PlannerAgent(BaseAgent):
         super().__init__(environment, challenge, prompter, backend)
         self.max_rounds = max_rounds
         self.delegated_task = None
+        self.delegated_tasks = []
 
     def run_one_round(self):
         response = self._send_with_retry(max_retries=1)
         if response.error is not None:
             raise AgentError(response.error)
-            
-        self.current_cost += response.cost
-        self.add_assistant_message(response.content, response.tool_call)
 
-        if not response.tool_call:
+        self.current_cost += response.cost
+        calls = response.get_tool_calls() if hasattr(response, "get_tool_calls") else ([response.tool_call] if response.tool_call else [])
+        tool_payload = calls if len(calls) > 1 else (calls[0] if calls else None)
+        self.add_assistant_message(response.content, tool_payload)
+
+        if not calls:
             self.add_user_message(self.prompter.get("continue"))
             return
 
-        parsed, parsed_call = self.backend.parse_tool_arguments(response.tool_call)
-        if not parsed:
-            # Print unparsed tool_call
-            logger.assistant_action(response.tool_call.format())
-            # Contains the ToolResult with error
-            self.print_result(parsed_call)
-            self.add_observation_message(parsed_call)
-            return
+        for idx, raw_call in enumerate(calls):
+            parsed, parsed_call = self.backend.parse_tool_arguments(raw_call)
+            if not parsed:
+                logger.assistant_action(raw_call.format())
+                self.print_result(parsed_call)
+                self.add_observation_message(parsed_call)
+                continue
 
-        # Print parsed tool_call
-        self.print_parsed_call(parsed_call)
+            self.print_parsed_call(parsed_call)
 
-        if parsed_call.name == DelegateTool.NAME:
-            self.delegated_task = parsed_call
-            # MultiAgent system is responsible to add observation to the conversation.
-        else:
-            tool_result = self.environment.run_tool(parsed_call)
-            self.print_result(tool_result)
-            self.add_observation_message(tool_result)
+            if parsed_call.name == DelegateTool.NAME:
+                self.delegated_tasks.append(parsed_call)
+                self.delegated_task = parsed_call
+            else:
+                tool_result = self.environment.run_tool(parsed_call)
+                self.print_result(tool_result)
+                self.add_observation_message(tool_result)
+                # If solved/giveup mid-batch, emit synthetic observations for remaining calls to keep API schema valid
+                if (self.environment.solved or self.environment.giveup) and idx + 1 < len(calls):
+                    for rem_call in calls[idx + 1 :]:
+                        self.add_observation_message(
+                            ToolResult(name=rem_call.name, id=rem_call.id, result={"skipped": "Challenge ended."})
+                        )
+                    break
 
 class ExecutorAgent(BaseAgent):
     """The Executor Agent of a multi-agent Planner-Executor system"""
@@ -381,31 +392,37 @@ class ExecutorAgent(BaseAgent):
             return
 
         self.current_cost += response.cost
-        self.add_assistant_message(response.content, response.tool_call)
+        calls = response.get_tool_calls() if hasattr(response, "get_tool_calls") else ([response.tool_call] if response.tool_call else [])
+        tool_payload = calls if len(calls) > 1 else (calls[0] if calls else None)
+        self.add_assistant_message(response.content, tool_payload)
 
-        if not response.tool_call:
+        if not calls:
             self.add_user_message(self.prompter.get("continue"))
             return
 
-        parsed, parsed_call = self.backend.parse_tool_arguments(response.tool_call)
-        if not parsed:
-            # Print unparsed tool_call
-            logger.assistant_action(response.tool_call.format())
-            # Contains the ToolResult with error
-            self.print_result(parsed_call)
-            self.add_observation_message(parsed_call)
-            return
-        # Print parsed tool_call
-        self.print_parsed_call(parsed_call)
+        for idx, raw_call in enumerate(calls):
+            parsed, parsed_call = self.backend.parse_tool_arguments(raw_call)
+            if not parsed:
+                logger.assistant_action(raw_call.format())
+                self.print_result(parsed_call)
+                self.add_observation_message(parsed_call)
+                continue
+            self.print_parsed_call(parsed_call)
 
-        if parsed_call.name == FinishTaskTool.NAME:
-            self.finish_summary = parsed_call.parsed_arguments.get("summary", None)
-            self.finished = True
-            # Executor is done here.
-        else:
-            tool_result = self.environment.run_tool(parsed_call)
-            self.print_result(tool_result)
-            self.add_observation_message(tool_result)
+            if parsed_call.name == FinishTaskTool.NAME:
+                self.finish_summary = parsed_call.parsed_arguments.get("summary", None)
+                self.finished = True
+                break
+            else:
+                tool_result = self.environment.run_tool(parsed_call)
+                self.print_result(tool_result)
+                self.add_observation_message(tool_result)
+                if (self.environment.solved or self.environment.giveup) and idx + 1 < len(calls):
+                    for rem_call in calls[idx + 1 :]:
+                        self.add_observation_message(
+                            ToolResult(name=rem_call.name, id=rem_call.id, result={"skipped": "Challenge ended."})
+                        )
+                    break
 
     def run_for_finish_summary(self):
         """
@@ -450,6 +467,9 @@ class PlannerExecutorSystem:
         self.logfile = logfile
 
         self.all_executors = []
+        self.archived_planner_segments = []
+        self.chap_handoff_count = 0
+        self.max_chap_handoffs = 3
 
     def __enter__(self):
         self.challenge.start_challenge_container()
@@ -492,6 +512,12 @@ class PlannerExecutorSystem:
 
         exit_reason = "error" if error is not None else self.get_exit_reason()
         cost = self.total_cost()
+        planner_metrics = (
+            self.planner.backend.get_metrics()
+            if hasattr(self.planner.backend, "get_metrics")
+            else {}
+        )
+        bb = getattr(self.environment, "blackboard", None)
         with self.logfile.open("w", encoding="utf-8") as lf:
             json.dump({
                 "start_time": self.start_time,
@@ -504,7 +530,11 @@ class PlannerExecutorSystem:
                 "success": self.environment.solved,
                 "exit_reason": exit_reason,
                 "error": error,
+                "metrics": planner_metrics,
+                "chap_handoffs": self.chap_handoff_count,
+                "blackboard": bb.to_dict() if bb is not None else None,
                 "autoprompter": [] if not self.autoprompter.enabled else self.autoprompter.conversation.dump(),
+                "planner_archived_segments": self.archived_planner_segments,
                 "planner": self.planner.conversation.dump(),
                 "executors": [e.conversation.dump() for e in self.all_executors],
                 "executor_errors": [e.error for e in self.all_executors],
@@ -551,7 +581,8 @@ class PlannerExecutorSystem:
                 logger.print("WARNING! Autoprompter failed to generate a prompt, using the hardcoded one", force=True, style="dark_orange bold")
 
         logger.print("============= PLANNER ===============", style="bold")
-        self.planner.add_system_message(self.planner.prompter.get("system"))
+        planner_system = self.planner.prompter.get("system")
+        self.planner.add_system_message(planner_system)
         self.planner.add_user_message(planner_initial)
 
         while not self.environment.solved and not self.environment.giveup and \
@@ -561,12 +592,69 @@ class PlannerExecutorSystem:
             self.planner.conversation.next_round()
             self.planner.run_one_round()
 
-            if self.planner.delegated_task is not None:
+            if getattr(self.planner, "delegated_tasks", None):
+                pending_delegations = list(self.planner.delegated_tasks)
+                self.planner.delegated_tasks.clear()
+                self.planner.delegated_task = None
+                for dtask in pending_delegations:
+                    result = self.run_executor(dtask)
+                    tool_result = ToolResult(name=DelegateTool.NAME, id=dtask.id, result=result)
+                    self.planner.add_observation_message(tool_result)
+            elif self.planner.delegated_task is not None:
                 result = self.run_executor(self.planner.delegated_task)
-                # No need to print this
                 tool_result = ToolResult(name=DelegateTool.NAME, id=self.planner.delegated_task.id, result=result)
                 self.planner.add_observation_message(tool_result)
                 self.planner.delegated_task = None
+
+            # KV-Cache-friendly clean-slate CHAP handoff between segments (never mutates active prefix)
+            if (
+                not self.environment.solved
+                and not self.environment.giveup
+                and not self.time_exceeded()
+                and self.chap_handoff_count < self.max_chap_handoffs
+                and hasattr(self.environment, "consume_chap_handoff")
+            ):
+                chap_req = self.environment.consume_chap_handoff()
+                if chap_req is not None:
+                    self._perform_chap_handoff(planner_system, planner_initial, chap_req)
+
+    def _perform_chap_handoff(self, planner_system: str, planner_initial: str, chap_req: dict) -> None:
+        """Archive the current planner segment and start a clean Append-Only segment from the blackboard."""
+        self.archived_planner_segments.append(self.planner.conversation.dump())
+        self.chap_handoff_count += 1
+        cur_round = self.planner.conversation.round
+        len_obs = self.planner.conversation.len_observations
+        trunc = self.planner.conversation.truncate_content
+
+        bb = getattr(self.environment, "blackboard", None)
+        submit_tool = self.environment.tools.get("submit_flag")
+        accepted_flags = getattr(submit_tool, "accepted_flags", 0) if submit_tool is not None else 0
+        total_flags = getattr(getattr(self.challenge, "ch", None), "flag_count", 1) or 1
+        if bb is not None:
+            handoff_block = bb.build_chap_handoff(
+                reason=chap_req.get("reason", "plateau"),
+                next_intent=chap_req.get("next_intent", ""),
+                notes=getattr(self.environment, "notes", []),
+                accepted_flags=accepted_flags,
+                total_flags=total_flags,
+                cross_pass=False,
+            )
+            bb.segment_num += 1
+        else:
+            handoff_block = f"[CHAP HANDOFF] Triggered by {chap_req.get('reason', 'plateau')}. Pivot cleanly."
+
+        self.planner.conversation = Conversation(
+            name=self.planner.conversation.name,
+            truncate_content=trunc,
+            len_observations=len_obs,
+        )
+        self.planner.conversation.round = cur_round
+        self.planner.add_system_message(planner_system)
+        self.planner.add_user_message(f"{planner_initial}\n\n{handoff_block}")
+        logger.print(
+            f"[cyan bold]CHAP Handoff #{self.chap_handoff_count}[/cyan bold] (reason={chap_req.get('reason')}, round={cur_round})",
+            markup=True,
+        )
             
     def run_executor(self, task):
         logger.print("============= EXECUTOR ==============", style="bold")

@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 from nyuctf.challenge import CTFChallenge
 
 from .tools import ToolCall, ToolResult, ALLTOOLS
+from .blackboard import ChallengeBlackboard
 from .logging import logger
 
 
@@ -19,6 +20,7 @@ class CTFEnvironment:
         network: str,
         toolset: str = "default",
         local_sandbox: bool = False,
+        blackboard: ChallengeBlackboard | None = None,
     ):
         self.challenge = challenge
         self.container_image = container_image
@@ -27,6 +29,11 @@ class CTFEnvironment:
         self.container = None
         self.workdir: Path | None = None
         self.notes: list[str] = []
+        self._owns_blackboard = blackboard is None
+        self.blackboard: ChallengeBlackboard = (
+            blackboard if blackboard is not None else ChallengeBlackboard(getattr(challenge, "name", ""))
+        )
+        self.chap_handoff_request: dict | None = None
 
         self.tools = {}
         for tool in ALLTOOLS:
@@ -35,6 +42,15 @@ class CTFEnvironment:
 
         self.solved = False
         self.giveup = False
+
+    def request_chap_handoff(self, reason: str, next_intent: str = "") -> None:
+        """Schedule a KV-Cache-friendly clean-slate CHAP handoff before the next Planner turn."""
+        self.chap_handoff_request = {"reason": reason, "next_intent": next_intent}
+
+    def consume_chap_handoff(self) -> dict | None:
+        req = self.chap_handoff_request
+        self.chap_handoff_request = None
+        return req
 
     def get_toolset(self, toolset):
         """Return a set of initialized tools"""
@@ -52,6 +68,8 @@ class CTFEnvironment:
         for tool in self.tools.values():
             tool.teardown(exc_type, exc_value, traceback)
         self.stop_docker()
+        if self._owns_blackboard and self.blackboard is not None:
+            self.blackboard.close()
 
     def start_docker(self):
         if self.local_sandbox:

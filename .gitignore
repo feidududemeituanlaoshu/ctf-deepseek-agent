@@ -4,6 +4,7 @@
 
 # Logs & Runtime Outputs
 logs/
+logs_tsecbench/
 *.jsonl
 flags_output.csv
 state.json

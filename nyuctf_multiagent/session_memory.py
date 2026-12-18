@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -61,6 +62,26 @@ def _sanitize(text: str, max_len: int = 180) -> str:
     return s[:max_len]
 
 
+_CATEGORY_KEYWORDS = {
+    "web": {"flask", "werkzeug", "django", "fastapi", "express", "nextjs", "laravel", "wordpress", "php", "nginx", "apache", "jinja", "jinja2", "ssti", "sqli", "xss", "csrf", "cors", "jwt", "xxe", "ssrf", "lfi", "rfi", "graphql", "prototype", "cookie", "session", "oauth", "saml", "upload", "traversal"},
+    "binary": {"elf", "pwn", "gdb", "rop", "ret2libc", "heap", "uaf", "bof", "canary", "pie", "shellcode"},
+    "crypto": {"rsa", "aes", "ecc", "ecb", "cbc", "gcm", "ecdsa", "lcg", "prng", "padding", "xor", "md5", "sha1", "hash"},
+    "cloud": {"docker", "kubernetes", "k8s", "cap_", "sudo", "suid", "cron", "gitea", "gitlab", "jenkins"},
+    "network": {"smb", "ldap", "smtp", "ssh", "ftp", "dns", "pcap", "wireshark", "snmp", "mqtt", "grpc", "redis", "mongodb", "postgres", "postgresql", "mysql", "mariadb"},
+}
+
+
+def infer_category(tags: set[str]) -> str:
+    best_cat = "general"
+    best_hits = 0
+    for cat, kw in _CATEGORY_KEYWORDS.items():
+        hits = len(tags & kw)
+        if hits > best_hits:
+            best_hits = hits
+            best_cat = cat
+    return best_cat
+
+
 def extract_tech_tags(text: str) -> set[str]:
     """Extract normalized technical domain keywords from text."""
     tokens = set(re.findall(r"[a-z0-9_]{2,24}", (text or "").lower()))
@@ -75,6 +96,7 @@ class MemoryEntry:
     tags: list[str]
     notes: list[str]
     key_actions: list[str]
+    category: str = "general"
 
 
 class SessionMemory:
@@ -104,14 +126,16 @@ class SessionMemory:
                 if not isinstance(item, dict):
                     continue
                 try:
+                    raw_tags = list(item.get("tags") or [])[:12]
                     self._entries.append(
                         MemoryEntry(
                             unique_code=str(item.get("unique_code", "seed")),
                             solved=bool(item.get("solved", False)),
                             exit_reason=str(item.get("exit_reason", "unknown")),
-                            tags=list(item.get("tags") or [])[:12],
+                            tags=raw_tags,
                             notes=list(item.get("notes") or [])[:4],
                             key_actions=list(item.get("key_actions") or [])[:4],
+                            category=str(item.get("category") or infer_category(set(raw_tags))),
                         )
                     )
                     loaded += 1
@@ -178,6 +202,7 @@ class SessionMemory:
             tags=tags[:12],
             notes=sanitized_notes,
             key_actions=key_actions,
+            category=infer_category(set(tags)),
         )
         with self._lock:
             # Replace prior entry for same challenge if re-run
@@ -202,19 +227,40 @@ class SessionMemory:
         with self._lock:
             snapshot = list(self._entries)
 
-        wins: list[tuple[int, MemoryEntry]] = []
-        lessons: list[tuple[int, MemoryEntry]] = []
+        if not snapshot:
+            return ""
+
+        q_cat = infer_category(q_tags)
+        # Compute lightweight BM25-style IDF over corpus tags so rare vuln tags outrank common ones
+        n_docs = len(snapshot)
+        df: dict[str, int] = {}
+        for entry in snapshot:
+            for t in set(entry.tags):
+                df[t] = df.get(t, 0) + 1
+
+        wins: list[tuple[float, MemoryEntry]] = []
+        lessons: list[tuple[float, MemoryEntry]] = []
         for entry in snapshot:
             if exclude_code and entry.unique_code == exclude_code:
                 continue
-            shared = q_tags & set(entry.tags)
+            e_tags = set(entry.tags)
+            shared = q_tags & e_tags
             if len(shared) < min_overlap:
+                continue
+            # Category mismatch guard: if both query and entry have strong distinct domains, require higher overlap
+            e_cat = entry.category or infer_category(e_tags)
+            if q_cat != "general" and e_cat != "general" and q_cat != e_cat and len(shared) < (min_overlap + 1):
                 continue
             weighted = sum(tag_weight(t) for t in shared)
             if weighted < min_score:
                 continue
-            # Slightly prefer live in-run memories over pre-seeded entries on ties
-            rank_score = weighted + (0 if entry.unique_code.startswith("seed_") else 1)
+            idf_score = sum(
+                tag_weight(t) * math.log(1.0 + (n_docs - df.get(t, 0) + 0.5) / (df.get(t, 0) + 0.5))
+                for t in shared
+            )
+            cat_bonus = 1.2 if (q_cat != "general" and q_cat == e_cat) else 0.0
+            live_bonus = 0.0 if entry.unique_code.startswith("seed_") else 0.8
+            rank_score = idf_score + cat_bonus + live_bonus
             if entry.solved:
                 wins.append((rank_score, entry))
             else:

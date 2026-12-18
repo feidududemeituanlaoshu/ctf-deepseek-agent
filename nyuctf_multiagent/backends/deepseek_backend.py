@@ -129,6 +129,23 @@ class DeepSeekBackend(OpenAIBackend):
         ]
         self._reasoning_cache = {}
         self._escalated = False
+        self._metrics = {
+            "api_calls": 0,
+            "api_errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_hit_tokens": 0,
+            "multi_tool_turns": 0,
+        }
+
+    def get_metrics(self) -> dict:
+        m = dict(self._metrics)
+        pt = m["prompt_tokens"]
+        m["cache_hit_rate"] = round(m["cache_hit_tokens"] / pt, 4) if pt > 0 else 0.0
+        m["model"] = self.model
+        m["api_model"] = self.api_model
+        m["escalated"] = self._escalated
+        return m
 
     def escalate_to(self, target_model: str) -> bool:
         """Dynamically switch to a stronger DeepSeek model mid-challenge (e.g., deepseek-v4-pro)."""
@@ -179,23 +196,29 @@ class DeepSeekBackend(OpenAIBackend):
                 kwargs["top_p"] = top_p
         return self.client.chat.completions.create(**kwargs)
 
-    def calculate_cost(self, response):
+    def extract_usage(self, response) -> tuple[int, int, int]:
         usage = getattr(response, "usage", None)
         if not usage:
-            return 0.0
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) or 0
-        # Account for DeepSeek prefix cache hit discount (~10% of uncached input price)
+            return 0, 0, 0
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
         cache_hit = getattr(usage, "prompt_cache_hit_tokens", None)
         if cache_hit is None:
             details = getattr(usage, "prompt_tokens_details", None)
             cache_hit = getattr(details, "cached_tokens", 0) if details else 0
         cache_hit = min(int(cache_hit or 0), prompt_tokens)
+        return prompt_tokens, completion_tokens, cache_hit
+
+    def calculate_cost(self, response):
+        prompt_tokens, completion_tokens, cache_hit = self.extract_usage(response)
+        if prompt_tokens == 0 and completion_tokens == 0:
+            return 0.0
         cache_miss = max(0, prompt_tokens - cache_hit)
         input_cost = self.in_price * cache_miss + (self.in_price * 0.1) * cache_hit
         return input_cost + self.out_price * completion_tokens
 
-    def send(self, messages):
+    def format_messages(self, messages) -> list[dict]:
+        """Deterministically serialize conversation messages for KV Cache prefix stability."""
         is_reasoning = self.MODELS[self.model].get("reasoning", False)
         send_reasoning = is_reasoning and (os.getenv("NAIWA_SEND_REASONING", "1").strip() != "0")
         formatted_messages = []
@@ -212,57 +235,79 @@ class DeepSeekBackend(OpenAIBackend):
                     "content": m.content if m.content is not None else "",
                 }
                 if m.tool_data is not None:
-                    if send_reasoning or m.tool_data.id in self._reasoning_cache:
-                        msg["reasoning_content"] = self._reasoning_cache.get(m.tool_data.id, "")
+                    tc_list = m.tool_data if isinstance(m.tool_data, list) else [m.tool_data]
+                    first_id = tc_list[0].id if tc_list else None
+                    if send_reasoning or (first_id and first_id in self._reasoning_cache):
+                        msg["reasoning_content"] = self._reasoning_cache.get(first_id, "")
                     msg["tool_calls"] = [
                         {
-                            "id": m.tool_data.id,
+                            "id": tc.id,
                             "type": "function",
                             "function": {
-                                "name": m.tool_data.name,
-                                "arguments": m.tool_data.arguments,
+                                "name": tc.name,
+                                "arguments": tc.arguments,
                             },
                         }
+                        for tc in tc_list
                     ]
                 elif send_reasoning:
                     msg["reasoning_content"] = ""
             else:
                 msg = {"role": m.role.value, "content": m.content or ""}
             formatted_messages.append(msg)
+        return formatted_messages
+
+    def send(self, messages):
+        formatted_messages = self.format_messages(messages)
+        self._metrics["api_calls"] += 1
 
         try:
             response = self._call_model(formatted_messages)
+            prompt_tokens, completion_tokens, cache_hit = self.extract_usage(response)
+            self._metrics["prompt_tokens"] += prompt_tokens
+            self._metrics["completion_tokens"] += completion_tokens
+            self._metrics["cache_hit_tokens"] += cache_hit
             cost = self.calculate_cost(response)
             choice_msg = response.choices[0].message
         except BadRequestError as e:
+            self._metrics["api_errors"] += 1
             return BackendResponse(error=f"Backend Error: {e}")
         except Exception as e:
+            self._metrics["api_errors"] += 1
             return BackendResponse(error=f"Unexpected API Error: {e}")
 
         reasoning_text = getattr(choice_msg, "reasoning_content", None) or ""
+        parsed_tool_calls: list[ToolCall] = []
         if choice_msg.tool_calls and len(choice_msg.tool_calls) > 0:
             if len(choice_msg.tool_calls) > 1:
-                from ..logging import logger as _logger
-                _logger.debug_message(
-                    f"Model returned {len(choice_msg.tool_calls)} parallel tool_calls; executing first call only."
-                )
-            oai_call = choice_msg.tool_calls[0]
-            if reasoning_text:
-                self._reasoning_cache[oai_call.id] = reasoning_text
+                self._metrics["multi_tool_turns"] += 1
+            first_id = choice_msg.tool_calls[0].id
+            if reasoning_text and first_id:
+                self._reasoning_cache[first_id] = reasoning_text
                 # Cap cache size to prevent unbounded memory growth on long runs
                 if len(self._reasoning_cache) > 128:
                     oldest_key = next(iter(self._reasoning_cache))
                     self._reasoning_cache.pop(oldest_key, None)
-            tool_call = ToolCall(
-                name=oai_call.function.name,
-                id=oai_call.id,
-                arguments=oai_call.function.arguments,
-            )
-        else:
-            tool_call = None
+            for oai_call in choice_msg.tool_calls:
+                parsed_tool_calls.append(
+                    ToolCall(
+                        name=oai_call.function.name,
+                        id=oai_call.id,
+                        arguments=oai_call.function.arguments,
+                    )
+                )
 
+        first_call = parsed_tool_calls[0] if parsed_tool_calls else None
         display_content = choice_msg.content
-        if not display_content and reasoning_text and tool_call is not None:
+        if not display_content and reasoning_text and first_call is not None:
             display_content = f"[R1 Thought] {reasoning_text[:500]}..." if len(reasoning_text) > 500 else f"[R1 Thought] {reasoning_text}"
 
-        return BackendResponse(content=display_content, tool_call=tool_call, cost=cost)
+        return BackendResponse(
+            content=display_content,
+            tool_call=first_call,
+            tool_calls=parsed_tool_calls or None,
+            cost=cost,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_hit_tokens=cache_hit,
+        )

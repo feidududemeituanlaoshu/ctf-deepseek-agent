@@ -55,6 +55,18 @@ class SaveNoteTool(Tool):
             while len(self.get_summary()) > self.MAX_TOTAL_CHARS and len(self.environment.notes) > 1:
                 self.environment.notes.pop(0)
 
+        # Mirror saved notes into the structured dual-graph blackboard (if present)
+        bb = getattr(self.environment, "blackboard", None)
+        if bb is not None:
+            run_cmd = self.environment.tools.get("run_command")
+            ld = getattr(run_cmd, "loop_detector", None)
+            step = len(ld.history) if ld is not None else 0
+            low = text.lower()
+            if any(k in low for k in ("ruled out", "no vuln", "dead end", "not vulnerable", "404 only", "failed:")):
+                bb.add_node(node_type="fact", summary=text[:400], status="ruled_out", source_step=step)
+            else:
+                bb.add_node(node_type="fact", summary=text[:400], status="verified", source_step=step)
+
         return {"saved": True, "notes": self.get_summary()}
 
     def print_tool_call(self, tool_call):

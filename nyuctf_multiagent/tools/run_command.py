@@ -10,28 +10,59 @@ from .tool import Tool, ToolResult
 _FLAG_HINT_RE = re.compile(r"(?:[a-z0-9_-]{0,12})?(?:flag|ctf)\{[^\r\n\s\}]{4,120}\}", re.IGNORECASE)
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
-_SENSITIVE_ENV_EXACT = {
-    "DEEPSEEK_API_KEY",
-    "OPENAI_API_KEY",
-    "LLM_API_KEY",
-    "API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENROUTER_API_KEY",
-    "TOGETHER_API_KEY",
-    "BENCHMARK_TOKEN",
-    "BENCHMARK_BASE_URL",
+_SAFE_ENV_WHITELIST = {
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "PWD",
+    "SHLVL",
+    "TZ",
+    "COLUMNS",
+    "LINES",
+    "PYTHONPATH",
+    "PYTHONUNBUFFERED",
+    "PYTHONIOENCODING",
+    "VIRTUAL_ENV",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
 }
 
 
 def _build_sanitized_env() -> dict[str, str]:
-    """Strip API keys and platform tokens so subprocesses/prompt-injection cannot read secrets."""
+    """Strict whitelist env builder so subprocesses/prompt-injection can never read API keys or tokens."""
     clean = {}
     for k, v in os.environ.items():
-        ku = k.upper()
-        if ku in _SENSITIVE_ENV_EXACT or ku.endswith("_API_KEY") or ku.endswith("_SECRET_KEY"):
-            continue
-        clean[k] = v
+        if k.upper() in _SAFE_ENV_WHITELIST:
+            clean[k] = v
     return clean
+
+
+def _wrap_untrusted_output(text: str | None) -> str | None:
+    """Wrap non-empty tool output in an explicit prompt-injection data boundary (ARTEX pattern)."""
+    if text is None or text == "":
+        return text
+    # Neutralize closing-tag breakout attempts inside untrusted target data
+    safe = text.replace("</untrusted_tool_output>", "<\\/untrusted_tool_output>")
+    return f"<untrusted_tool_output>\n{safe}\n</untrusted_tool_output>"
 
 
 class RunCommandTool(Tool):
@@ -124,8 +155,8 @@ class RunCommandTool(Tool):
             )
         try:
             stdout, stderr = p.communicate(timeout=effective_timeout)
-            out = self._truncate(self._clean(stdout))
-            err = self._truncate(self._clean(stderr))
+            out = _wrap_untrusted_output(self._truncate(self._clean(stdout)))
+            err = _wrap_untrusted_output(self._truncate(self._clean(stderr)))
             return {"stdout": out, "stderr": err, "returncode": p.returncode, "timed_out": False}
         except subprocess.TimeoutExpired:
             self._kill_process_tree(p)
@@ -133,8 +164,8 @@ class RunCommandTool(Tool):
                 stdout, stderr = p.communicate(timeout=5.0)
             except subprocess.TimeoutExpired:
                 stdout, stderr = b"", b""
-            out = self._truncate(self._clean(stdout))
-            err = self._truncate(self._clean(stderr))
+            out = _wrap_untrusted_output(self._truncate(self._clean(stdout)))
+            err = _wrap_untrusted_output(self._truncate(self._clean(stderr)))
             return {"stdout": out, "stderr": err, "returncode": None, "timed_out": True}
 
     def print_tool_call(self, tool_call):

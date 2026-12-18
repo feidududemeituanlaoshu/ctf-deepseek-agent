@@ -22,7 +22,17 @@ class Message:
         """
         d = {"role": str(self.role), "index": self.index, "content": self.content}
         if self.role == MessageRole.ASSISTANT and self.tool_data is not None:
-            if self.tool_data.parsed_arguments is not None:
+            if isinstance(self.tool_data, list):
+                calls = []
+                for tc in self.tool_data:
+                    if tc.parsed_arguments is not None:
+                        calls.append({"name": tc.name, "parsed_args": tc.parsed_arguments})
+                    else:
+                        calls.append({"name": tc.name, "args": tc.arguments})
+                d["tool_calls"] = calls
+                if calls:
+                    d["tool_call"] = calls[0]
+            elif self.tool_data.parsed_arguments is not None:
                 d["tool_call"] = {"name": self.tool_data.name, "parsed_args": self.tool_data.parsed_arguments}
             else:
                 d["tool_call"] = {"name": self.tool_data.name, "args": self.tool_data.arguments}
