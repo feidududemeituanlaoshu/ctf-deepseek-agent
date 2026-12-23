@@ -1,41 +1,42 @@
-# Naiwa — Autonomous CTF & Security Evaluation Agent
+# Naiwa V2 — Autonomous CTF & Enterprise Security Evaluation Agent
 
-**Naiwa** 是一个面向 **TSecBench** 与离线 CTF 基准评测设计的全类别自主安全评测智能体（基于 [NYU-LLM-CTF / D-CIPHER](https://github.com/NYU-LLM-CTF/nyuctf_agents) 深度重构），支持 **单容器托管模式（Hosted Sandbox ≤ 3 GB）** 与 **本地 API / SSLVPN 模式** 无缝切换。
+**Naiwa** 是一个面向 **TSecBench**、离线 CTF 竞赛与企业级全链路安全靶场设计的自主安全评测智能体（基于 [NYU-LLM-CTF / D-CIPHER](https://github.com/NYU-LLM-CTF/nyuctf_agents) 深度重构）。目前已完成 **V2 旗舰架构升级**，支持 **单容器托管模式（Hosted Sandbox ≤ 3 GB）** 与 **本地 API / SSLVPN 模式** 无缝切换。
 
-> **实战成绩**：
+> **实战成绩（V1 基准）**：
 > - **2026 四川大学 CTF 新生赛（智能夺旗赛）**：三等奖（2 小时 51/63 题得分，16,750 分）
 > - **TSecBench v1（63 题基准）**：57 分钟首轮 51 全对 + 2 部分对（云安全 6/6 AK、对抗规避 14/14 AK、Web 16/18、二进制 11/13），实测 **KV Cache 命中率 91.2%–98.5%**
 > - **高难综合题集（50 题）**：单次覆盖 50/50 题，多阶段续命机制支持连续打通 5 阶段复合靶场
 
 ---
 
-## 核心架构特性
+## V2 核心架构亮点
 
-### 1. 高命中率 KV Cache 设计（实测 91.2%–98.5%）
-- **Append-Only 对话历史**（`--context-window 0`）：避免每轮滑动改写历史观测破坏前缀缓存。
-- **确定性序列化**：`deepseek_backend.py` 对 `tool_schemas` 按工具名固定排序，观察值使用 `json.dumps(..., sort_keys=True)`，确保跨轮次前缀逐字节一致。
-- **写入时去噪压缩**：`run_command.py` 在结果写入上下文前即剥离 ANSI 控制符与多余空行，减少无效 Token 膨胀。
+### 1. 双图结构化黑板 + 轻量长程接力（CHAP）
+- **SQLite 双图黑板**（`nyuctf_multiagent/blackboard.py`、`tools/blackboard_tools.py`）：零外部依赖维护 **资产图（Asset Graph）**、**探索图（Exploration Graph）**、**覆盖账本（Coverage Ledger）** 与 **FTS5 历史轨迹归档（`search_trace`）**，跨子任务与跨 Pass 自动继承资产、凭据、已验证事实与已排除路径，彻底消除长链路“失忆”与重复侦察。
+- **KV Cache 友好的长程接力（CHAP）**：常规阶段坚持 Append-Only 对话前缀（`--context-window 0`）+ 确定性排序 `tool_schemas` + `json.dumps(..., sort_keys=True)` 观察值序列化，维持 **91%–98.5% KV Cache 命中率**；当单题进入超长周期或跨 Pass 续跑时，将黑板结构化状态压缩为紧凑锚点注入新会话。
 
-### 2. 三级无屏障流水线与自适应多轮冲刺（`run_tsecbench.py`）
-- **无屏障 3 路连续并发**：跨 `T1（快速）→ T2（标准）→ T3（高分）` 持续填满并发槽位，消除阶段等待空转。
-- **动态时间配额与盈余结转**：根据总时长预算（`NAIWA_RUN_BUDGET_SECS`）与剩余题数自适应分配单题配额。
-- **A/B/C 分层 Pass 1 / 2 / 3 冲刺**：
-  - **Pass 1**：零提示全分速通；多 Flag 题每拿下一个 Flag 自动触发 `[STAGE-REFRESH]` 刷新轮次与时间上限，并追加工作状态锚点。
-  - **Pass 2 / 3**：自动继承清洗后的关键笔记与失败摘要，按需解锁官方提示（`get_hint`）并切换高阶推理模型。
-- **零回合并行预侦察**：首轮 LLM 调用前并发探测基础服务信息，减少前几轮机械试探。
-- **断点续跑与容错**：启动时自动清理遗留活跃容器，内置 `start_challenge` 6 次重试、`close_challenge` 重试及任务超时快速收尾。
+### 2. 全能执行层工具链（13 个 Planner 原生工具）
+| 工具名 | 实现模块 | 核心能力 |
+| :--- | :--- | :--- |
+| `blackboard` / `search_trace` | `tools/blackboard_tools.py` | 读写资产/凭据/排除假设覆盖账本，FTS5 检索历史执行轨迹 |
+| `job` | `tools/jobs.py` | 后台异步任务管理器（长耗时扫描/求解/爆破后台运行，不阻塞主线） |
+| `interactive_session` | `tools/interactive_session.py` | 持久化交互式会话（基于 `tmux`/pty，支持持久化 `gdb`/远程终端） |
+| `browser` | `tools/browser_tool.py` | Playwright 无头浏览器封装（攻克 SPA/JS 渲染与复杂前端状态，支持可选构建） |
+| `target_dialogue` | `tools/dialogue_tool.py` | 多轮对话交互引擎（面向智能体安全评估与仿真社工类多轮交互靶标） |
+| `source_audit` | `tools/source_audit.py` | 基于 `ripgrep` 的大型代码库快速静态检索与调用链审计 |
+| `run_command` / `create_file` | `tools/run_command.py` | 环境变量白名单隔离、`os.killpg` 进程树超时清理、写入时 ANSI/空行去噪 |
+| `search_knowledge` / `save_note` | `tools/knowledge.py`, `tools/notes.py` | SQLite FTS5（BM25）离线知识库检索（67 张技术卡 + 11 条常见误区） |
+| `submit_flag` / `delegate` | `run_tsecbench.py`, `agent.py` | 服务端权威 Flag 校验与子任务委派 |
 
-### 3. 动态模型路由与智能循环检测
-- **自动卡壳升级**：默认以高速 `deepseek-flash` 起跑，遇到循环停滞或超过步数阈值时自动无缝升级至 `deepseek-v4-pro`；高难重试直接由 `deepseek-v4-pro` 开局。
-- **信息增益平台期剪枝**（`nyuctf_multiagent/loop_detector.py`）：归一化时间戳、随机数字与十六进制地址后计算真实信息增量，避免在无进展路径上长时间空转。
+### 3. 防队头阻塞调度 + 精准模型升级 + Noise Governor
+- **Anti-HOL（防队头阻塞）多轮调度**（`run_tsecbench.py`）：无屏障 3 路连续流水线，限制超长多阶段靶场并发占位，优先快速收割高 ROI 单目标题，再集中攻坚多阶段深度靶场；对连续零进展死胡同题自动降权后置。
+- **动态模型路由与升级**（`backends/deepseek_backend.py`）：高速 `deepseek-flash` 起跑，卡壳/达步数阈值或进入高难二三刷时无缝切换 `deepseek-v4-pro`；支持完整多 `tool_call` 执行与单层退避重试。
+- **Per-Host Noise Governor**（`nyuctf_multiagent/noise_governor.py`）：线程安全的按主机速率控制、随机抖动与 429/503 指数退避（支持 `NAIWA_NOISE_PROFILE=quiet|balanced|aggressive`）。
+- **跨题经验记忆库**（`nyuctf_multiagent/session_memory.py`）：类别过滤 + 加权标签检索 + 原子落盘，预置脱敏经验库 `knowledge/seed_memory.json`。
 
-### 4. 离线知识库与跨题经验记忆
-- **SQLite FTS5（BM25）离线检索**（`nyuctf_multiagent/tools/knowledge.py`）：零外部依赖，内置 `knowledge/techniques.json`（67 张技术卡片）与 `knowledge/traps.json`（11 条常见误区）。
-- **跨题经验记忆**（`nyuctf_multiagent/session_memory.py`）：线程安全加权标签检索与原子落盘，支持在评测过程中动态沉淀成功路径与踩坑记录。
-
-### 5. 单容器离线工具链与安全隔离
-- **轻量全栈镜像**（`docker/hosted/Dockerfile.naiwa`，Ubuntu 22.04，解压仅 ~1.79 GB）：内置 `nmap`、`tshark`、`sqlmap`、`smbclient`、`ldap-utils`、`socat`、`proxychains4`、`gdb`、`strace`、`binwalk`、`exiftool`、`pwntools`、`z3-solver`、`pycryptodome`、`gmpy2`、`ropper` 等常用工具。
-- **安全护栏**：容器以非 root 用户 `naiwa` 运行，代码目录 `/app/naiwa` 保持 `root:root` 只读；子进程剥离 API Key 与平台 Token；超时通过进程组（`os.killpg`）彻底清理残留子进程。
+### 4. 安全隔离与离线工具链
+- **轻量全栈镜像**（`docker/hosted/Dockerfile.naiwa`，Ubuntu 22.04，非 root `naiwa` 用户，`/app/naiwa` 只读）：内置 `nmap`、`tshark`、`ripgrep`、`tmux`、`sqlmap`、`smbclient`、`ldap-utils`、`socat`、`proxychains4`、`gdb`、`strace`、`binwalk`、`exiftool`、`pwntools`、`z3-solver`、`pycryptodome`、`gmpy2`、`ropper` 等。
+- **安全加固**：子进程环境变量白名单、预侦察防越界重定向、启动自动清理遗留活跃容器、可选本地 VPN 预检（`--vpn-check-url`）。
 
 ---
 
@@ -43,24 +44,26 @@
 
 ```text
 .
-├── run_tsecbench.py              # TSecBench 评测主入口（流水线调度 / 多轮冲刺 / 预侦察）
-├── run_dcipher.py                # 离线单题 D-CIPHER 评测入口
-├── run_local_scuctf.ps1          # 本地 SSLVPN + Docker 一键启动脚本
-├── configs/deepseek/             # DeepSeek Planner-Executor 配置文件
+├── run_tsecbench.py                  # TSecBench 评测主入口（Anti-HOL 调度 / 多轮冲刺 / 预侦察）
+├── run_dcipher.py                    # 离线单题 D-CIPHER 评测入口
+├── run_local_scuctf.ps1              # 本地 SSLVPN + Docker 一键启动脚本
+├── HANDOFF_V2.md                     # V1 → V2 架构交接与演进记录
+├── configs/deepseek/                 # Planner-Executor 配置与提示词
 ├── docker/hosted/
-│   ├── Dockerfile.naiwa          # 正式赛单容器托管镜像（全难度）
-│   ├── Dockerfile.naiwa-test     # 测试版镜像（仅 medium,hard）
-│   └── entrypoint_hosted.sh      # 容器默认启动入口
-├── knowledge/
-│   ├── techniques.json           # 离线安全技术知识卡片（FTS5 检索）
-│   ├── traps.json                # 常见误区卡片
-│   └── seed_memory.json          # 脱敏预置经验库
+│   ├── Dockerfile.naiwa              # 正式赛单容器镜像（支持 INSTALL_BROWSER=1 可选浏览器层）
+│   ├── Dockerfile.naiwa-test         # 测试版镜像（仅 medium,hard）
+│   └── entrypoint_hosted.sh          # 容器默认启动入口
+├── knowledge/                        # 离线 FTS5 技术卡、误区卡与脱敏预置经验库
+├── tests/
+│   ├── test_v2_phase1.py             # V2 一期回归测试（黑板 / CHAP / 调度 / 安全隔离）
+│   └── test_v2_phase2.py             # V2 二期回归测试（异步任务 / 交互会话 / 浏览器 / 对话 / 审计）
 └── nyuctf_multiagent/
+    ├── blackboard.py                 # SQLite 双图黑板、覆盖账本与 FTS5 轨迹归档
+    ├── noise_governor.py             # 按主机速率控制与退避器
+    ├── loop_detector.py              # 信息增益与平台期检测
+    ├── session_memory.py             # 跨题经验记忆库
     ├── backends/deepseek_backend.py  # DeepSeek/OpenAI 兼容后端与模型升级
-    ├── loop_detector.py              # 信息增益与循环检测
-    ├── session_memory.py             # 跨题记忆库
-    ├── environment.py                # 本地沙箱与工作区管理
-    └── tools/                        # run_command / create_file / knowledge 等工具
+    └── tools/                        # V2 全套 13 项执行与分析工具
 ```
 
 ---
@@ -69,20 +72,24 @@
 
 ### 1. 构建单容器镜像
 ```powershell
-# 构建正式赛镜像并导出离线包
+# 标准轻量版（<= 3 GB 托管限制，解压 ~1.8 GB）
 docker build -f docker/hosted/Dockerfile.naiwa -t naiwa-hosted:latest .
 docker save -o naiwa-hosted.tar naiwa-hosted:latest
+
+# 如赛制允许更大体积，可开启 Playwright + Chromium 无头浏览器层：
+docker build -f docker/hosted/Dockerfile.naiwa --build-arg INSTALL_BROWSER=1 -t naiwa-hosted-browser:latest .
 ```
 
 ### 2. 托管模式（TSecBench Hosted）
-直接上传 `naiwa-hosted.tar`，在平台环境变量中配置：
+上传 `naiwa-hosted.tar`，在平台环境变量中配置：
 
 | 变量名 | 说明 |
 | :--- | :--- |
 | `DEEPSEEK_API_KEY` | 大模型 API Key（也兼容 `OPENAI_API_KEY` 自动兜底） |
 | `DEEPSEEK_BASE_URL` | 选填，自定义 OpenAI 兼容接口地址（托管模式默认自动适配 `.tsecbench.gw` 网关） |
-| `NAIWA_RUN_BUDGET_SECS` | 选填，任务总时长预算（秒），如 2 小时填 `7200`、3 小时填 `10800` |
-| `NAIWA_ESCALATE_MODEL` | 选填，卡壳升级模型，默认 `deepseek-v4-pro`（填 `none` 可关闭） |
+| `NAIWA_RUN_BUDGET_SECS` | 选填，任务总时长预算（秒），如 2 小时填 `7200`、8 小时填 `28800` |
+| `NAIWA_ESCALATE_MODEL` | 选填，卡壳/二三刷升级模型，默认 `deepseek-v4-pro`（填 `none` 可关闭） |
+| `NAIWA_NOISE_PROFILE` | 选填，请求速率档位：`quiet` / `balanced`（默认）/ `aggressive` |
 | `NAIWA_DIFFICULTIES` | 选填，难度白名单（如 `medium,hard`，留空为全部） |
 
 > `BENCHMARK_BASE_URL` 与 `BENCHMARK_TOKEN` 在托管模式下由平台自动注入。
@@ -100,13 +107,10 @@ docker run --rm -it `
   naiwa-hosted:latest
 ```
 
----
-
-## 演进路线（V2 规划）
-- [ ] 结构化共享黑板（资产拓扑 / 凭据 / 已验证证据 / 已排除假设）与 KV Cache 友好的长程接力（CHAP）
-- [ ] 后台异步任务管理器与持久化交互式会话（`tmux` / `pexpect`）
-- [ ] 无头浏览器（Playwright）与大型源码库快速静态检索工作流
-- [ ] 防队头阻塞的多阶段并发限流与全过程可观测指标看板
+### 4. 运行 V2 自动化回归测试
+```powershell
+python -m unittest tests/test_v2_phase1.py tests/test_v2_phase2.py -v
+```
 
 ---
 
