@@ -46,8 +46,6 @@
 .
 ├── run_tsecbench.py                  # TSecBench 评测主入口（Anti-HOL 调度 / 多轮冲刺 / 预侦察）
 ├── run_dcipher.py                    # 离线单题 D-CIPHER 评测入口
-├── run_local_scuctf.ps1              # 本地 SSLVPN + Docker 一键启动脚本
-├── HANDOFF_V2.md                     # V1 → V2 架构交接与演进记录
 ├── configs/deepseek/                 # Planner-Executor 配置与提示词
 ├── docker/hosted/
 │   ├── Dockerfile.naiwa              # 正式赛单容器镜像（支持 INSTALL_BROWSER=1 可选浏览器层）

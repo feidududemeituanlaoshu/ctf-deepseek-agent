@@ -1,6 +1,7 @@
 # Environment & Secrets
 .env
 *.env.local
+keys.cfg
 
 # Logs & Runtime Outputs
 logs/
